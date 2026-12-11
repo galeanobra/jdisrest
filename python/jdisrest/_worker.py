@@ -58,8 +58,10 @@ class Worker:
     ``worker_id`` (default: ``worker-py-`` and eight random hex digits) must be
     unique among the workers of a run: the master tracks one task in flight per
     id and requeues it when that id asks for a new task (it takes the request as
-    a sign that the result was lost), so workers that share an id keep taking
-    each other's tasks back and most of their results are refused with 404.
+    a sign that the result was lost), and it hands nothing to a request of an id
+    that has sent a newer one, so workers that share an id keep taking each
+    other's tasks back, most of their results are refused with 404, and their
+    waiting requests are answered with 204.
     """
 
     HEARTBEAT_INTERVAL     = 15   # seconds between heartbeats
@@ -187,7 +189,13 @@ class Worker:
         report of a task listed below, a 2xx other than 200 to a task request, or
         a 200 whose payload names no task (no integer ``taskId``).
         So a proxy that keeps answering 502 for a master that is gone stops the
-        worker as a refused connection does. A heartbeat fails on a network error
+        worker as a refused connection does. A task request that the master took
+        but has not answered within :attr:`REQUEST_TIMEOUT` does not fail: the
+        master is busy (for instance creating tasks for many workers that asked
+        at once), not gone, so the worker asks again at once, neither counting
+        the request nor clearing the count, and leaves it to the heartbeats to
+        tell whether the master is alive. A connection that is refused or not
+        made in time still fails. A heartbeat fails on a network error
         and on any answer other than 2xx. The count of failed requests starts
         again whenever the master answers as the protocol expects: 204 to a task
         request, or an answer to the report of a task, whether it took it (2xx)
@@ -303,11 +311,21 @@ class Worker:
 
         while not self._stop.is_set():
             try:
-                resp = self._session.get(
-                    f"{self.master_url}/api/v1/tasks/next",
-                    params={"workerId": self.worker_id},
-                    timeout=self.REQUEST_TIMEOUT,
-                )
+                try:
+                    resp = self._session.get(
+                        f"{self.master_url}/api/v1/tasks/next",
+                        params={"workerId": self.worker_id},
+                        timeout=self.REQUEST_TIMEOUT,
+                    )
+                except requests.exceptions.ReadTimeout:
+                    # The master took the request but has not answered it in time: it is
+                    # busy, not gone. Ask again at once, neither counting an error nor
+                    # clearing the count; the heartbeat thread tells whether it is alive.
+                    log.warning(
+                        f"Worker {self.worker_id}: no answer to a task request within "
+                        f"{self.REQUEST_TIMEOUT}s — the master is busy, asking again"
+                    )
+                    continue
 
                 if resp.status_code == 204:
                     consecutive_errors = 0

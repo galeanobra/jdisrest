@@ -272,7 +272,10 @@ on.
 
 The master is taken as gone after 5 failed requests in a row (`Worker.MAX_CONSECUTIVE_ERRORS`):
 network errors and answers the protocol does not expect, such as the `502` of a proxy in front
-of a master that is gone, or a task without an integer `taskId`. A task received does not clear
+of a master that is gone, or a task without an integer `taskId`. A task request that the master
+took but has not answered within 40 seconds (`Worker.REQUEST_TIMEOUT`) is not one: the master is
+busy, for instance creating tasks for many workers that asked at once, so the worker asks again
+at once, neither counting the request nor clearing the count. A task received does not clear
 the count until its result or error report gets an answer. Heartbeats go every 15 seconds on
 their own connection; one that fails (a network error or an answer other than 2xx) is logged as
 a warning and retried after 5 seconds, and 3 failures in a row (`Worker.MAX_HEARTBEAT_FAILURES`)

@@ -24,6 +24,7 @@ import es.unex.jdisrest.util.TraceWriter;
 import java.io.File;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -114,7 +115,12 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      */
     protected volatile int evaluations = 0;
     protected long initTime;
-    protected final AtomicLong idCounter = new AtomicLong(0);
+    /**
+     * The identifier of the next task ({@link #createTaskIdentifier()}): a random value below
+     * 2<sup>40</sup> at first, drawn from {@link ThreadLocalRandom}, so that it draws nothing from
+     * {@code JMetalRandom} and a seeded run draws the random numbers it drew before.
+     */
+    protected final AtomicLong idCounter = new AtomicLong(ThreadLocalRandom.current().nextLong(1L << 40));
     protected Archive<S> archive;
     /** Mirrors the current population variables for O(1) duplicate detection. */
     protected final Set<List<?>> populationSignatures = Collections.synchronizedSet(new HashSet<>());
@@ -209,6 +215,19 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     // Spring Boot (started in SteadyStateMaster) accepts HTTP connections from workers.
     // No ServerSocket, no per-worker threads, no ssWorkerTalker.
 
+    /**
+     * Allocates the identifier of a new task. Thread-safe.
+     *
+     * <p>Identifiers are opaque: unique within the run and increasing, but the first one is a
+     * random value below 2<sup>40</sup>, not 0, so that two runs seldom share identifiers. A late
+     * result of a task of an earlier run, posted by a worker that outlived its master to a new
+     * master on the same host and port, then names no task of this run and gets {@code 404},
+     * instead of being recorded in another solution. They stay below 2<sup>53</sup>, so clients
+     * that decode JSON numbers as doubles (MATLAB's {@code jsondecode}, JavaScript) read them
+     * exactly.
+     *
+     * @return the identifier
+     */
     public long createTaskIdentifier() {
         return idCounter.getAndIncrement();
     }

@@ -2,7 +2,6 @@ package es.unex.jdisrest.distributed;
 
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.problem.Problem;
-import es.unex.jdisrest.util.Log;
 import es.unex.jdisrest.util.Timings;
 
 import java.time.Duration;
@@ -18,21 +17,23 @@ import java.util.concurrent.*;
  * model, workers operate independently: as soon as one evaluation finishes the worker
  * immediately requests the next task without waiting for a generation barrier.
  *
- * <h2>Singleton pattern</h2>
+ * <h2>Registration</h2>
  * Spring Boot beans ({@code TaskController}, {@code WorkerController},
  * {@code WatchdogScheduler}) are instantiated by the Spring IoC container while the
  * {@link AbstractMaster} constructor starts the REST server, before this constructor registers
- * the master. {@link #INSTANCE} provides a
- * static bridge that controllers can call via {@link #getInstance()} to reach the master.
- * Only one {@code SteadyStateMaster} instance should be active per JVM; constructing a second
- * instance overwrites {@code INSTANCE} with a warning.
+ * the master. {@link #getInstance()} is the static bridge through which they reach it. The REST
+ * layer of a JVM serves one master at a time, steady-state or generational: another master can
+ * be created only once this one has been shut down, and then takes its place (see
+ * {@link AbstractMaster#AbstractMaster(String, int)}).
  *
  * <h2>Task-creation lock</h2>
  * {@link #claimNextTask(String, int)} may be invoked concurrently from multiple
  * request threads of the REST layer when several workers poll for work
  * simultaneously. The {@link #taskCreationLock} guard ensures that
  * {@link #createNewTask()} is called by at most one thread at a time, preventing
- * duplicate offspring from being generated in parallel.
+ * duplicate offspring from being generated in parallel. A request whose worker gives it up
+ * while it waits for the lock creates nothing once it gets it (see
+ * {@link #claimNextTask(String, int)}).
  *
  * @param <T> type of {@link ParallelTask} managed by this master
  * @param <R> type of the final algorithm result
@@ -48,19 +49,14 @@ public abstract class SteadyStateMaster<T extends ParallelTask<?>, R> extends Ab
     private static final Duration STOP_CHECK_INTERVAL = Duration.ofMillis(200);
 
     /**
-     * Singleton reference shared with Spring beans. {@code volatile} to ensure safe
-     * publication across threads (the Spring thread reads it; the algorithm thread writes
-     * it in the constructor).
-     */
-    private static volatile SteadyStateMaster<?, ?> INSTANCE;
-
-    /**
-     * Returns the active {@code SteadyStateMaster} singleton so that Spring beans can delegate to it.
+     * Returns the master the REST layer serves, if it is a {@code SteadyStateMaster}, so that
+     * Spring beans can delegate to it.
      *
-     * @return the singleton instance, or {@code null} if none has been constructed yet
+     * @return the master, or {@code null} if the REST layer serves no master (none has finished
+     *         its constructor yet, or the one that has is being replaced) or a generational one
      */
     public static SteadyStateMaster<?, ?> getInstance() {
-        return INSTANCE;
+        return servedMaster() instanceof SteadyStateMaster<?, ?> master ? master : null;
     }
 
     /** The optimization problem whose {@code evaluate()} method workers will invoke. */
@@ -82,24 +78,23 @@ public abstract class SteadyStateMaster<T extends ParallelTask<?>, R> extends Ab
 
     /**
      * Initializes the master, starts the Spring Boot REST server (via
-     * {@link AbstractMaster}), and registers this instance as the singleton.
+     * {@link AbstractMaster}), and registers this instance as the master the REST layer serves.
      *
      * @param host    the hostname or IP address to advertise in the discovery file
      * @param port    the HTTP port the REST server should listen on
      * @param problem the optimization problem to be solved
+     * @throws IllegalStateException if another master of this JVM has not been shut down, or if
+     *                               the REST server cannot be started
      */
     public SteadyStateMaster(String host, int port, Problem problem) {
         super(host, port);
-        if (INSTANCE != null) {
-            Log.warn("Overwriting existing SteadyStateMaster singleton. Only one master instance should be active per JVM.");
-        }
-        INSTANCE = this;
         this.problem = problem;
+        register();
     }
 
     /**
-     * Creates a master without a REST server, not registered as the singleton, for the tests of
-     * this package (see {@link AbstractMaster#AbstractMaster()}).
+     * Creates a master without a REST server, not registered with the REST layer, for the tests
+     * of this package (see {@link AbstractMaster#AbstractMaster()}).
      *
      * @param problem the optimization problem to be solved
      */
@@ -119,16 +114,23 @@ public abstract class SteadyStateMaster<T extends ParallelTask<?>, R> extends Ab
      *
      * <p>The dispatch sequence is:
      * <ol>
+     *   <li>Number the request ({@link #requested}).</li>
      *   <li>Try a non-blocking poll on the pending queue.</li>
-     *   <li>If the queue is empty and the algorithm is still running, acquire
-     *       {@link #taskCreationLock} and re-check (double-checked locking). If still
-     *       empty, call {@link #createNewTask()} to generate fresh offspring.</li>
-     *   <li>If still no task (e.g., stopping condition was met between steps 1 and 2),
-     *       perform a timed poll for up to {@code timeoutSeconds} — this is the
-     *       long-polling window.</li>
-     *   <li>If a task was obtained, move it to {@link #inFlightTasks} and update the
-     *       worker's registry entry ({@link #recordDispatch}, which also requeues the
-     *       worker's previous task if it is still in flight).</li>
+     *   <li>If the queue is empty, the algorithm is still running and the worker has not given
+     *       the request up ({@link #isGivenUp}: it has sent a newer one), acquire
+     *       {@link #taskCreationLock} and re-check both (double-checked locking): the worker
+     *       may have given the request up while it waited for the lock, typically because
+     *       creating tasks for many workers that asked at once took longer than they wait. If
+     *       the queue is still empty and the request still awaited, call
+     *       {@link #createNewTask()} to generate fresh offspring.</li>
+     *   <li>If still no task (e.g., stopping condition was met between steps 2 and 3), and the
+     *       request has not been given up, perform a timed poll for up to
+     *       {@code timeoutSeconds} — this is the long-polling window.</li>
+     *   <li>If a task was obtained, hand it out ({@link #handOut}): it moves to
+     *       {@link #inFlightTasks}, held by the worker, and the worker's previous task goes
+     *       back to the queue if it is still in flight; unless the worker has given the request
+     *       up meanwhile, in which case the task goes back to the queue and the request gets
+     *       nothing.</li>
      * </ol>
      *
      * <p>Once the master needs no more results ({@link #needsNoMoreResults()}: a stop has been
@@ -148,44 +150,48 @@ public abstract class SteadyStateMaster<T extends ParallelTask<?>, R> extends Ab
      * without consulting the stopping condition or creating a task: the worker gets
      * {@code 204 No Content} and asks again a few seconds later.
      *
+     * <p>A request whose worker has given it up returns {@code null} as soon as the master
+     * notices, so it creates no task, does not wait in the long-poll and holds no task; nobody
+     * reads its answer.
+     *
      * @param workerId       the unique identifier of the requesting worker
      * @param timeoutSeconds maximum time in seconds to wait for a task if none is
      *                       immediately available (long-poll window)
      * @return the next task for the worker to evaluate, or {@code null} if no task
      *         became available within {@code timeoutSeconds}, the algorithm is not ready
-     *         yet or the master needs no more results (the HTTP layer returns
-     *         {@code 204 No Content} in that case)
+     *         yet, the master needs no more results or the worker has given the request up
+     *         (the HTTP layer returns {@code 204 No Content} in that case)
      * @throws InterruptedException if the thread is interrupted while waiting
      */
     public T claimNextTask(String workerId, int timeoutSeconds) throws InterruptedException {
+        long request = requested(workerId);
         if (needsNoMoreResults() || !isReady()) {
             return null;  // 410 Gone, or 204 until the algorithm can serve
         }
         T task = pendingTaskQueue.poll();
 
-        if (task == null && stoppingConditionIsNotMet()) {
+        if (task == null && !isGivenUp(workerId, request) && stoppingConditionIsNotMet()) {
             synchronized (taskCreationLock) {
-                // Re-check after acquiring lock: another thread may have created tasks
-                task = pendingTaskQueue.poll();
-                if (task == null && stoppingConditionIsNotMet()) {
-                    task = createNewTask();
+                // Re-check after acquiring the lock: another thread may have created tasks, and
+                // the worker may have given this request up while it waited for the lock
+                if (!isGivenUp(workerId, request)) {
+                    task = pendingTaskQueue.poll();
+                    if (task == null && stoppingConditionIsNotMet()) {
+                        task = createNewTask();
+                    }
                 }
             }
         }
 
         // Long-poll fallback: wait if the algorithm is still running but produced nothing
-        if (task == null) {
+        if (task == null && !isGivenUp(workerId, request)) {
             task = pendingTaskQueue.poll(timeoutSeconds, TimeUnit.SECONDS);
         }
-        if (task != null && needsNoMoreResults()) {
-            task = null;  // a stop or the end arrived meanwhile: hand nothing out
+        if (task == null || needsNoMoreResults()) {
+            return null;  // nothing, or a stop or the end arrived meanwhile: hand nothing out
         }
-
-        if (task != null) {
-            // Register the task as in-flight and mark the worker as busy
-            recordDispatch(workerId, task);
-        }
-        return task;
+        // In flight and held by the worker, unless the worker has given the request up meanwhile
+        return handOut(workerId, request, task) ? task : null;
     }
 
     // ── SteadyStateAlgorithm implementation ────────────────────────────────────────────

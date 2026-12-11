@@ -3,7 +3,6 @@ package es.unex.jdisrest.distributed;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.problem.Problem;
 import org.uma.jmetal.solution.Solution;
-import es.unex.jdisrest.util.Log;
 import es.unex.jdisrest.util.SolutionVariables;
 
 import java.time.Duration;
@@ -30,14 +29,14 @@ import java.util.function.IntSupplier;
  *       cycle repeats.</li>
  * </ol>
  *
- * <h2>Singleton pattern</h2>
+ * <h2>Registration</h2>
  * Spring Boot beans ({@code TaskController}, {@code WorkerController},
  * {@code WatchdogScheduler}) are initialized by the Spring IoC container while the
  * {@link AbstractMaster} constructor starts the REST server, before this constructor registers
- * the master. {@link #INSTANCE} provides a static
- * bridge that allows controllers to reach the active master via {@link #getInstance()}.
- * Only one {@code GenerationalMaster} should exist per JVM; a second construction overwrites
- * {@code INSTANCE} with a warning.
+ * the master. {@link #getInstance()} is the static bridge through which they reach it. The REST
+ * layer of a JVM serves one master at a time, steady-state or generational: another master can
+ * be created only once this one has been shut down, and then takes its place (see
+ * {@link AbstractMaster#AbstractMaster(String, int)}).
  *
  * @param <T> type of {@link ParallelTask} managed by this master
  * @param <R> type of the final algorithm result
@@ -46,18 +45,14 @@ import java.util.function.IntSupplier;
 public abstract class GenerationalMaster<T extends ParallelTask<?>, R> extends AbstractMaster<T, R> implements GenerationalAlgorithm<T, R> {
 
     /**
-     * Singleton reference shared with Spring beans. {@code volatile} to ensure safe
-     * publication across threads.
-     */
-    private static volatile GenerationalMaster<?, ?> INSTANCE;
-
-    /**
-     * Returns the active {@code GenerationalMaster} singleton so that Spring beans can delegate to it.
+     * Returns the master the REST layer serves, if it is a {@code GenerationalMaster}, so that
+     * Spring beans can delegate to it.
      *
-     * @return the singleton instance, or {@code null} if none has been constructed yet
+     * @return the master, or {@code null} if the REST layer serves no master (none has finished
+     *         its constructor yet, or the one that has is being replaced) or a steady-state one
      */
     public static GenerationalMaster<?, ?> getInstance() {
-        return INSTANCE;
+        return servedMaster() instanceof GenerationalMaster<?, ?> master ? master : null;
     }
 
     /** The optimization problem whose {@code evaluate()} method workers will invoke. */
@@ -80,9 +75,11 @@ public abstract class GenerationalMaster<T extends ParallelTask<?>, R> extends A
     /**
      * Monotonically increasing task identifier counter. Each call to
      * {@link #createTaskIdentifier()} increments and returns this value, guaranteeing
-     * that every task has a unique ID within the lifetime of the master process.
+     * that every task has a unique ID within the lifetime of the master. It starts at a random
+     * value below 2<sup>30</sup>, drawn from {@link ThreadLocalRandom} so that a seeded run draws
+     * the random numbers it drew before, which leaves room for more than a billion tasks.
      */
-    protected final AtomicInteger idCounter = new AtomicInteger(0);
+    protected final AtomicInteger idCounter = new AtomicInteger(ThreadLocalRandom.current().nextInt(1 << 30));
 
     /**
      * How often {@link #waitForEvaluatedTasks()} re-checks the discards and the stop while it
@@ -109,26 +106,25 @@ public abstract class GenerationalMaster<T extends ParallelTask<?>, R> extends A
 
     /**
      * Initializes the master, starts the Spring Boot REST server (via
-     * {@link AbstractMaster}), and registers this instance as the singleton.
+     * {@link AbstractMaster}), and registers this instance as the master the REST layer serves.
      *
      * @param host           the hostname or IP address to advertise in the discovery file
      * @param port           the HTTP port the REST server should listen on
      * @param problem        the optimization problem to be solved
      * @param populationSize the number of individuals per generation
+     * @throws IllegalStateException if another master of this JVM has not been shut down, or if
+     *                               the REST server cannot be started
      */
     public GenerationalMaster(String host, int port, Problem problem, int populationSize) {
         super(host, port);
-        if (INSTANCE != null) {
-            Log.warn("Overwriting existing GenerationalMaster singleton. Only one master instance should be active per JVM.");
-        }
-        INSTANCE = this;
         this.problem = problem;
         this.populationSize = populationSize;
+        register();
     }
 
     /**
-     * Creates a master without a REST server, not registered as the singleton, for the tests of
-     * this package (see {@link AbstractMaster#AbstractMaster()}).
+     * Creates a master without a REST server, not registered with the REST layer, for the tests
+     * of this package (see {@link AbstractMaster#AbstractMaster()}).
      *
      * @param problem        the optimization problem to be solved
      * @param populationSize the number of individuals per generation
@@ -160,31 +156,33 @@ public abstract class GenerationalMaster<T extends ParallelTask<?>, R> extends A
      * flight, so that a task whose result would be refused does not keep a worker busy for
      * nothing.
      *
-     * <p>Until the algorithm is ready ({@link #isReady()}) it returns {@code null} at once. A task
-     * handed out is registered with {@link #recordDispatch}, which also requeues the worker's
-     * previous task if it is still in flight.
+     * <p>Until the algorithm is ready ({@link #isReady()}) it returns {@code null} at once. The
+     * request is numbered first ({@link #requested}), and a task obtained is handed out with
+     * {@link #handOut}, which also requeues the worker's previous task if it is still in flight;
+     * if the worker has given the request up meanwhile (it has sent a newer one, see
+     * {@link #isGivenUp}), the task goes back to the queue for another request instead, and
+     * this one gets nothing.
      *
      * @param workerId       the unique identifier of the requesting worker
      * @param timeoutSeconds maximum time in seconds to wait for a task if none is
      *                       immediately available (long-poll window)
      * @return the next pending task, or {@code null} if none arrived within
-     *         {@code timeoutSeconds}, the algorithm is not ready yet or a stop has been
-     *         requested (the HTTP layer returns {@code 204 No Content})
+     *         {@code timeoutSeconds}, the algorithm is not ready yet, a stop has been
+     *         requested or the worker has given the request up (the HTTP layer returns
+     *         {@code 204 No Content})
      * @throws InterruptedException if the thread is interrupted while waiting
      */
     public T claimNextTask(String workerId, int timeoutSeconds) throws InterruptedException {
+        long request = requested(workerId);
         if (needsNoMoreResults() || !isReady()) {
             return null;  // 410 Gone, or 204 until the algorithm can serve
         }
         T task = pendingTaskQueue.poll(timeoutSeconds, TimeUnit.SECONDS);
-        if (task != null && needsNoMoreResults()) {
-            return null;  // a stop arrived while the worker was waiting: hand nothing out
+        if (task == null || needsNoMoreResults()) {
+            return null;  // nothing, or a stop arrived while the worker was waiting: hand nothing out
         }
-        if (task != null) {
-            // Register the task as in-flight and mark the worker as busy
-            recordDispatch(workerId, task);
-        }
-        return task;
+        // In flight and held by the worker, unless the worker has given the request up meanwhile
+        return handOut(workerId, request, task) ? task : null;
     }
 
     // ── GenerationalAlgorithm implementation ─────────────────────────────────────────────
@@ -318,6 +316,11 @@ public abstract class GenerationalMaster<T extends ParallelTask<?>, R> extends A
     /**
      * Allocates and returns a unique identifier for a new task.
      * Thread-safe; uses an {@link AtomicInteger} internally.
+     *
+     * <p>Identifiers are opaque: the first one is a random value below 2<sup>30</sup>, not 0, so
+     * that two runs seldom share identifiers, and a late result of a task of an earlier run,
+     * posted to a new master on the same host and port, names no task of this run and gets
+     * {@code 404} instead of being recorded in another solution.
      *
      * @return a strictly increasing integer identifier
      */

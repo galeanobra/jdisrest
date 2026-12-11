@@ -313,6 +313,46 @@ def test_a_204_clears_the_count_of_failed_requests():
     assert len(_calls(responses, "/tasks/next")) == 2 * Worker.MAX_CONSECUTIVE_ERRORS
 
 
+# A master that takes a task request but does not answer it in time is busy, not gone.
+READ_TIMEOUT = requests.exceptions.ReadTimeout("read timed out")
+
+
+@responses.activate
+def test_task_requests_the_master_does_not_answer_in_time_do_not_stop_the_worker(caplog):
+    responses.add(responses.POST, HEARTBEAT, status=200)
+    for _ in range(Worker.MAX_CONSECUTIVE_ERRORS + 2):
+        responses.add(responses.GET, NEXT, body=READ_TIMEOUT)
+    responses.add(responses.GET, NEXT, status=410)
+
+    assert Worker(MASTER, worker_id="w").run(lambda v: 0.0) == "finished"
+    assert len(_calls(responses, "/tasks/next")) == Worker.MAX_CONSECUTIVE_ERRORS + 3
+    assert any("the master is busy, asking again" in m for m in _messages(caplog, logging.WARNING))
+
+
+@responses.activate
+def test_a_task_request_the_master_does_not_answer_in_time_neither_counts_nor_clears_the_count():
+    responses.add(responses.POST, HEARTBEAT, status=200)
+    for _ in range(Worker.MAX_CONSECUTIVE_ERRORS - 1):
+        responses.add(responses.GET, NEXT, status=503)
+    responses.add(responses.GET, NEXT, body=READ_TIMEOUT)
+    responses.add(responses.GET, NEXT, status=503)
+    responses.add(responses.GET, NEXT, status=410)
+
+    assert Worker(MASTER, worker_id="w").run(lambda v: 0.0) == "master-lost"
+    assert len(_calls(responses, "/tasks/next")) == Worker.MAX_CONSECUTIVE_ERRORS + 1
+
+
+@pytest.mark.parametrize("failure", [requests.exceptions.ConnectTimeout("connect timed out"),
+                                     requests.exceptions.ConnectionError("connection refused")])
+@responses.activate
+def test_a_connection_refused_or_not_made_in_time_still_counts(failure):
+    responses.add(responses.POST, HEARTBEAT, status=200)
+    responses.add(responses.GET, NEXT, body=failure)
+
+    assert Worker(MASTER, worker_id="w").run(lambda v: 0.0) == "master-lost"
+    assert len(_calls(responses, "/tasks/next")) == Worker.MAX_CONSECUTIVE_ERRORS
+
+
 @responses.activate
 def test_results_that_never_get_through_stop_the_worker_and_each_is_reported_as_an_error():
     responses.add(responses.POST, HEARTBEAT, status=200)

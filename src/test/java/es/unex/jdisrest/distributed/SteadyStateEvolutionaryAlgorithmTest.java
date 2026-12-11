@@ -161,6 +161,19 @@ class SteadyStateEvolutionaryAlgorithmTest {
                 "a second mating that yields no child fails as the first would");
     }
 
+    // ── Task identifiers ──────────────────────────────────────────────────────
+
+    @Test
+    void taskIdentifiersFollowEachOtherFromARandomStartBelowTwoToThe40() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = algorithm(10);
+        long first = algorithm.createTaskIdentifier();
+
+        assertEquals(first + 1, algorithm.createTaskIdentifier(), "unique and increasing within the run");
+        assertTrue(first >= 0 && first < 1L << 40, "exact as a JSON double, with room for any run: " + first);
+        assertNotEquals(first, algorithm(10).createTaskIdentifier(),
+            "another run starts elsewhere, so a late result of this one names no task of it (fails once in 2^40)");
+    }
+
     // ── Duplicate filter ──────────────────────────────────────────────────────
 
     @Test
@@ -241,6 +254,18 @@ class SteadyStateEvolutionaryAlgorithmTest {
         assertEquals(1, algorithm.getEvaluations(), "and used");
         assertFalse(post(algorithm, second, "w2"), "once run() has returned, the next one is refused");
         assertTrue(algorithm.runEnded());
+    }
+
+    @Test
+    void runStoppedBeforeItsFirstResultHasAnEmptyResult() throws InterruptedException {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = algorithm(100);
+        Thread thread = start(algorithm);
+
+        stderrOf(algorithm::requestStop);
+        awaitEnd(thread);
+
+        assertEquals(0, algorithm.getEvaluations());
+        assertEquals(List.of(), algorithm.getResult(), "no solution, and no exception from the empty archive");
     }
 
     @Test

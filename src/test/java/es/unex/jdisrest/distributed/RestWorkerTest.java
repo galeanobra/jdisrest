@@ -73,6 +73,15 @@ class RestWorkerTest {
             Duration.ofSeconds(2), Duration.ofMillis(20), Duration.ofMillis(20),
             Duration.ofMillis(20), Duration.ofMillis(20));
 
+    /** Like {@link #FAST}, but the worker gives a {@code GET /next} up after 300 ms. */
+    private static final ClientTimings SHORT_NEXT_TIMEOUT = new ClientTimings(
+            Duration.ofSeconds(2), Duration.ofMillis(300), Duration.ofSeconds(5),
+            Duration.ofSeconds(2), Duration.ofSeconds(30), Duration.ofMillis(20),
+            Duration.ofMillis(20), Duration.ofMillis(20));
+
+    /** How long a busy master takes to answer: well past the timeout of {@link #SHORT_NEXT_TIMEOUT}. */
+    private static final Duration BUSY = Duration.ofSeconds(2);
+
     private FakeMaster master;
 
     @BeforeEach
@@ -95,8 +104,15 @@ class RestWorkerTest {
         }
     }
 
-    /** One scripted answer; a {@code null} body is sent as an empty body. */
-    record Answer(int status, String body) {}
+    /**
+     * One scripted answer, sent after {@code delay}; a {@code null} body is sent as an empty body.
+     */
+    record Answer(int status, String body, Duration delay) {
+
+        Answer(int status, String body) {
+            this(status, body, Duration.ZERO);
+        }
+    }
 
     /** A scriptable stand-in for the master's REST API. */
     static final class FakeMaster implements AutoCloseable {
@@ -140,6 +156,7 @@ class RestWorkerTest {
                     if (tasksAfterFirstHeartbeat) firstHeartbeat.await(2, TimeUnit.SECONDS);
                     Answer scripted = next.poll();
                     answer = scripted != null ? scripted : nextDefault.get();
+                    if (!answer.delay().isZero()) Thread.sleep(answer.delay());
                 } else if (path.endsWith("/result")) {
                     answer = new Answer(resultStatus, resultStatus == 200 ? null : "{\"reason\":\"scripted\"}");
                 } else if (path.endsWith("/error")) {
@@ -795,6 +812,29 @@ class RestWorkerTest {
         runToCompletion(worker(intSphere(1)));
 
         assertEquals(11, master.requests("/next").size(), "a 204 must reset the count, so the worker reaches the 410");
+    }
+
+    @Test
+    void nextTaskTheMasterDoesNotAnswerInTimeIsNoErrorAndTheWorkerAsksAgain() throws Exception {
+        // A busy master takes the requests but answers each after the worker has given it up.
+        for (int i = 0; i < 6; i++) master.next.add(new Answer(204, null, BUSY));
+
+        runToCompletion(new RestWorker<>(master.url(), intSphere(1), "worker-test", SHORT_NEXT_TIMEOUT));
+
+        assertEquals(7, master.requests("/next").size(),
+                "six unanswered requests are no lost master: the worker must reach the 410");
+    }
+
+    @Test
+    void nextTaskTheMasterDoesNotAnswerInTimeNeitherCountsNorClearsTheCount() throws Exception {
+        for (int i = 0; i < 4; i++) master.next.add(new Answer(500, null));
+        master.next.add(new Answer(204, null, BUSY));
+        master.next.add(new Answer(500, null));
+
+        runToCompletion(new RestWorker<>(master.url(), intSphere(1), "worker-test", SHORT_NEXT_TIMEOUT));
+
+        assertEquals(6, master.requests("/next").size(),
+                "the fifth failure stops the worker: the unanswered request in between neither counted nor reset the count");
     }
 
     // ── Timings ───────────────────────────────────────────────────────────────

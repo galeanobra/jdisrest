@@ -7,6 +7,8 @@ import org.uma.jmetal.solution.integersolution.IntegerSolution;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,9 +20,9 @@ import static es.unex.jdisrest.distributed.AbstractMasterTest.stderrOf;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * How the masters hand out tasks before they are ready, once they need no more results and when
- * a worker claims again: tested on masters built without their REST server (constructing a real
- * one starts Spring).
+ * How the masters hand out tasks before they are ready, once they need no more results, when a
+ * worker claims again and when it has given a request up: tested on masters built without their
+ * REST server (constructing a real one starts Spring).
  */
 class SteadyStateMasterTest {
 
@@ -42,6 +44,9 @@ class SteadyStateMasterTest {
         volatile boolean ended = false;
         final AtomicInteger created = new AtomicInteger();
         final AtomicInteger stoppingConditionChecks = new AtomicInteger();
+        /** When set, {@code createNewTask} counts it down, then waits for {@link #release}. */
+        volatile CountDownLatch creating;
+        final CountDownLatch release = new CountDownLatch(1);
         private final AtomicLong ids = new AtomicLong(100);
 
         TestSteadyStateMaster() {
@@ -60,6 +65,14 @@ class SteadyStateMasterTest {
         @Override
         public ParallelTask<IntegerSolution> createNewTask() {
             created.incrementAndGet();
+            if (creating != null) {
+                creating.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            }
             return ParallelTask.create(ids.getAndIncrement(), intSolution(0));
         }
 
@@ -87,6 +100,36 @@ class SteadyStateMasterTest {
 
     static ParallelTask<IntegerSolution> task(long id) {
         return ParallelTask.create(id, intSolution((int) id));
+    }
+
+    /** A claim running on a thread of its own, as on a request thread of the REST layer. */
+    record Claim(FutureTask<ParallelTask<IntegerSolution>> result, Thread thread) {
+        static Claim start(AbstractMaster<ParallelTask<IntegerSolution>, Void> master, String workerId) {
+            FutureTask<ParallelTask<IntegerSolution>> result = new FutureTask<>(() -> switch (master) {
+                case SteadyStateMaster<ParallelTask<IntegerSolution>, Void> ss -> ss.claimNextTask(workerId, LONG_POLL_S);
+                case GenerationalMaster<ParallelTask<IntegerSolution>, Void> g -> g.claimNextTask(workerId, LONG_POLL_S);
+                default -> throw new AssertionError(master);
+            });
+            Thread thread = new Thread(result, "claim-of-" + workerId);
+            thread.setDaemon(true);
+            thread.start();
+            return new Claim(result, thread);
+        }
+
+        /** Waits until the claim's thread is in the given state, say waiting in the long-poll. */
+        Claim reaches(Thread.State state) throws InterruptedException {
+            Instant deadline = Instant.now().plus(AT_ONCE);
+            while (thread.getState() != state) {
+                assertTrue(Instant.now().isBefore(deadline), thread.getName() + " never got to " + state);
+                Thread.sleep(1);
+            }
+            return this;
+        }
+
+        /** The task the claim got, which it must have got without waiting out the long-poll. */
+        ParallelTask<IntegerSolution> get() throws Exception {
+            return result.get(AT_ONCE.toSeconds(), TimeUnit.SECONDS);
+        }
     }
 
     // ── Not ready ─────────────────────────────────────────────────────────────
@@ -245,5 +288,46 @@ class SteadyStateMasterTest {
 
         assertEquals(List.of(1L), master.getPendingTaskQueue().stream().map(ParallelTask::getIdentifier).toList(),
             "otherwise the generation would wait forever for a result that never comes");
+    }
+
+    // ── Requests given up ─────────────────────────────────────────────────────
+
+    @Test
+    void steadyStateRequestGivenUpWhileWaitingToCreateATaskCreatesNothingAndDoesNotWait() throws Exception {
+        // Creating tasks for many workers that asked at once can take longer than they wait: a
+        // request that times out on its worker's side while it waits for the creation lock is
+        // given up by the time it gets the lock.
+        TestSteadyStateMaster master = new TestSteadyStateMaster();
+        master.creating = new CountDownLatch(1);
+        Claim first = Claim.start(master, "w1");
+        assertTrue(master.creating.await(AT_ONCE.toSeconds(), TimeUnit.SECONDS), "w1 never started creating");
+        Claim waiting = Claim.start(master, "w2").reaches(Thread.State.BLOCKED);
+
+        master.requested("w2");  // w2 gave that request up and asked again
+        master.release.countDown();
+
+        assertEquals(100L, first.get().getIdentifier());
+        assertNull(waiting.get(), "nobody waits for the answer, which comes at once");
+        assertEquals(1, master.created.get(), "no task is created for the request given up");
+        assertEquals(List.of(100L), List.copyOf(master.inFlightTasks.keySet()));
+        assertTrue(master.getPendingTaskQueue().isEmpty());
+        assertNull(master.getWorkerRegistry().get("w2"), "w2 holds nothing");
+    }
+
+    @Test
+    void generationalRequestGivenUpDuringTheLongPollGetsNothingAndTheNewerOneIsServed() throws Exception {
+        TestGenerationalMaster master = new TestGenerationalMaster();
+        Claim older = Claim.start(master, "w1").reaches(Thread.State.TIMED_WAITING);
+        Claim newer = Claim.start(master, "w1").reaches(Thread.State.TIMED_WAITING);
+
+        stderrOf(() -> master.submitTasks(List.of(task(1), task(2))));
+
+        assertNull(older.get(), "the worker no longer waits for this answer");
+        ParallelTask<IntegerSolution> served = newer.get();
+        assertNotNull(served);
+        assertEquals(List.of(served.getIdentifier()), List.copyOf(master.inFlightTasks.keySet()));
+        assertEquals(1, master.getPendingTaskQueue().size(), "the other task waits for another request");
+        assertEquals(Set.of(1L, 2L), Set.of(served.getIdentifier(),
+                master.getPendingTaskQueue().peek().getIdentifier()));
     }
 }

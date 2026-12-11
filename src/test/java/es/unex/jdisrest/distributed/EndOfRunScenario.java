@@ -52,9 +52,10 @@ import static org.junit.jupiter.api.Assertions.*;
  * Three tasks are still in flight then, one for each late report. The tests run in order, and the
  * last one shuts the master down.
  *
- * <p>A master registers itself in static singletons ({@code SteadyStateMaster.getInstance()},
- * {@code MasterFacade}) that nothing resets, so each subclass starts a single master and needs a
- * JVM of its own: its name ends in {@code IT}, and Failsafe runs every such class in a new JVM
+ * <p>A master registers itself in the static REST layer of its JVM
+ * ({@code SteadyStateMaster.getInstance()}, {@code MasterFacade}), which serves one master at a
+ * time and keeps it registered after its shutdown, so each subclass starts a single master and
+ * needs a JVM of its own: its name ends in {@code IT}, and Failsafe runs every such class in a new JVM
  * ({@code mvn verify}, see {@code pom.xml}). The subclasses run only when the system property
  * {@code jdisrest.it} is {@code true}, which Failsafe sets, so that an IDE that runs every test in
  * one JVM skips them; set it to run one subclass on its own. Nothing is written to the working

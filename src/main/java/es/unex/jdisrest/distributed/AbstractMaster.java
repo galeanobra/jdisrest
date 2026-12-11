@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -45,7 +46,10 @@ import java.util.function.Consumer;
  *       </ol>
  *   </li>
  *   <li>Worker registration and heartbeat tracking via {@link #workerRegistry}. Each worker
- *       holds at most one task at a time: the one it was last given ({@link #recordDispatch}).</li>
+ *       holds at most one task at a time: the one it was last given ({@link #handOut}).</li>
+ *   <li>Numbering the task requests of each worker as they arrive ({@link #requested}), so that
+ *       a request its worker has given up, by sending a newer one, gets no task
+ *       ({@link #isGivenUp}, {@link #handOut}).</li>
  *   <li>The watchdog method {@link #requeueOrphanTasks(long)}, invoked every
  *       {@link Timings#WATCHDOG_INTERVAL_S} seconds by {@code WatchdogScheduler}, which detects
  *       dead workers and re-enqueues their tasks to prevent the algorithm from stalling.</li>
@@ -65,7 +69,7 @@ import java.util.function.Consumer;
  * {@code inFlightTasks.remove(id)} is the single point that decides what happens to a task in
  * flight: whichever of a result ({@link #submitResult(long, String, Consumer)}), a failure
  * ({@link #failInFlightTask(long)}), the watchdog or a new claim of the same worker
- * ({@link #recordDispatch}) removes it first owns it, and the others find nothing to do. A result
+ * ({@link #handOut}) removes it first owns it, and the others find nothing to do. A result
  * is written into the task's solution only after its report has won that removal, so a losing
  * report never touches a solution another thread is reading or writing.
  *
@@ -113,6 +117,16 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      * instances that track the worker's last-seen time and current task.
      */
     protected final ConcurrentHashMap<String, WorkerEntry> workerRegistry = new ConcurrentHashMap<>();
+
+    /** Numbers the requests for a task of every worker, in the order they arrive ({@link #requested}). */
+    private final AtomicLong requestCounter = new AtomicLong();
+
+    /**
+     * The number of each worker's latest request for a task ({@link #requested}). An entry goes
+     * when the watchdog removes its worker, so the map does not grow with every worker id ever
+     * seen.
+     */
+    private final ConcurrentHashMap<String, Long> latestRequests = new ConcurrentHashMap<>();
 
     /**
      * Default number of failed evaluations after which a task is discarded instead of retried
@@ -165,6 +179,29 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
     /** Set by the first call to {@link #shutdown()}, which makes later calls no-ops. */
     private final AtomicBoolean shutDown = new AtomicBoolean(false);
 
+    /** Set once {@link #shutdown()} has closed the REST server and stopped the status writer. */
+    private volatile boolean closed;
+
+    /** The URL this master advertises, for messages about it; {@code null} without a REST server. */
+    private final String url;
+
+    /** Guards {@link #restLayerOwner}, so that two masters cannot take the REST layer at once. */
+    private static final Object REST_LAYER_LOCK = new Object();
+
+    /**
+     * The master that holds the REST layer of this JVM: the last one whose server constructor
+     * started, until another takes its place once it has been shut down
+     * ({@link #takeRestLayer()}). {@code null} until then. Guarded by {@link #REST_LAYER_LOCK}.
+     */
+    private static AbstractMaster<?, ?> restLayerOwner;
+
+    /**
+     * The master the REST layer serves: {@link #restLayerOwner} once its constructor has finished
+     * ({@link #register()}), {@code null} before. The REST beans reach it through
+     * {@link SteadyStateMaster#getInstance()} and {@link GenerationalMaster#getInstance()}.
+     */
+    private static volatile AbstractMaster<?, ?> servedMaster;
+
     // ── Constructor ───────────────────────────────────────────────────────────
 
     /**
@@ -178,6 +215,16 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      * <p>The server keeps the JVM alive until {@link #shutdown()} is called (or the program ends
      * with {@link System#exit}).
      *
+     * <p>The REST layer of a JVM serves one master at a time: its servers reach the master through
+     * a static facade. So this constructor throws, before starting anything, while another master
+     * of this JVM has not been shut down (its {@link #shutdown()} has not returned). A master that
+     * has been shut down gives way: this one takes its place, with a warning that says so, and the
+     * REST layer forgets the earlier run (its counters, evaluation budget, start time,
+     * {@code status.json} writer and configuration handler), so the program calls
+     * {@code MasterFacade.init} and {@code MasterFacade.setConfigurationHandler} again for the
+     * new run. A master whose constructor throws after this one has returned, in a subclass, keeps
+     * the REST layer, and its server, until the JVM ends, since nothing can shut it down.
+     *
      * @param host the hostname or IP address to advertise in the discovery file. It must be an
      *             address the workers can reach: a blank or wildcard host ({@code 0.0.0.0},
      *             {@code ::}) is replaced by a routable address of this machine, with a warning
@@ -185,15 +232,23 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      *             interface ({@code server.address}, see {@link #defaultServerProperties()}).
      * @param port the HTTP port the server should listen on; {@code 0} picks a free port, which
      *             is the one advertised
-     * @throws IllegalStateException if the REST server cannot be started
+     * @throws IllegalStateException if another master of this JVM has not been shut down, or if
+     *                               the REST server cannot be started
      */
     protected AbstractMaster(String host, int port) {
-        restServer = startRestServer(port);
+        takeRestLayer();
+        try {
+            restServer = startRestServer(port);
+        } catch (RuntimeException e) {
+            releaseRestLayer();
+            throw e;
+        }
         int boundPort = restServer.getEnvironment().getProperty("local.server.port", Integer.class, port);
         String advertised = advertisedHost(host);
-        Log.info("REST server ready at " + urlOf(advertised, boundPort) + " — waiting for workers...");
+        url = urlOf(advertised, boundPort);
+        Log.info("REST server ready at " + url + " — waiting for workers...");
         endpointJson = endpointJson(advertised, boundPort);
-        endpointFile = writeMasterEndpointFile(endpointJson, urlOf(advertised, boundPort));
+        endpointFile = writeMasterEndpointFile(endpointJson, url);
     }
 
     /**
@@ -205,6 +260,82 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
         restServer = null;
         endpointFile = null;
         endpointJson = null;
+        url = null;
+    }
+
+    // ── One master at a time ──────────────────────────────────────────────────
+
+    /**
+     * Takes the REST layer of this JVM for this master, before its server starts (see
+     * {@link #AbstractMaster(String, int)}). From here until {@link #register()} the REST layer
+     * serves no master, so its endpoints answer as before any master exists.
+     *
+     * @throws IllegalStateException if another master of this JVM has not been shut down
+     */
+    final void takeRestLayer() {
+        AbstractMaster<?, ?> previous;
+        synchronized (REST_LAYER_LOCK) {
+            previous = restLayerOwner;
+            if (previous != null && !previous.closed) {
+                String reason = "Another master is still active in this JVM: " + previous.describe()
+                        + ". The REST layer serves one master at a time: call shutdown() on that master"
+                        + " before creating another, or run each master in a JVM of its own.";
+                Log.error(reason);
+                throw new IllegalStateException(reason);
+            }
+            restLayerOwner = this;
+            servedMaster = null;
+            if (previous != null) MasterFacade.reset();
+        }
+        if (previous != null) {
+            Log.warn("This JVM already ran a master (" + previous.describe() + "), which has been shut down;"
+                    + " this master takes its place in the REST layer, with counters and status.json of its own");
+        }
+    }
+
+    /** Gives the REST layer up again, for a constructor whose server could not start. */
+    private void releaseRestLayer() {
+        synchronized (REST_LAYER_LOCK) {
+            if (restLayerOwner == this) restLayerOwner = null;
+        }
+    }
+
+    /**
+     * Makes this master the one the REST layer serves, once it is fully built: called at the end
+     * of the server constructors of {@link SteadyStateMaster} and {@link GenerationalMaster}. Does
+     * nothing for a master that does not hold the REST layer, such as one built without a server.
+     */
+    final void register() {
+        synchronized (REST_LAYER_LOCK) {
+            if (restLayerOwner == this) servedMaster = this;
+        }
+    }
+
+    /**
+     * The master the REST layer serves, for {@link SteadyStateMaster#getInstance()} and
+     * {@link GenerationalMaster#getInstance()}.
+     *
+     * @return the master, or {@code null} if none is registered
+     */
+    static AbstractMaster<?, ?> servedMaster() {
+        return servedMaster;
+    }
+
+    /**
+     * Frees the REST layer whatever holds it, for the tests of this package that take it with
+     * masters built without a server, which cannot all be shut down in the order a test needs.
+     */
+    static void freeRestLayer() {
+        synchronized (REST_LAYER_LOCK) {
+            restLayerOwner = null;
+            servedMaster = null;
+        }
+        MasterFacade.reset();
+    }
+
+    /** The class of this master and the URL it serves, for messages. */
+    private String describe() {
+        return getClass().getName() + (url != null ? " serving " + url : "");
     }
 
     // ── Spring Boot startup ───────────────────────────────────────────────────
@@ -549,38 +680,135 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
     // ── Task dispatch (called by the masters' claimNextTask) ──────────────────
 
     /**
-     * Records that a task has been handed to a worker: puts it in {@link #inFlightTasks} and
-     * makes it the worker's {@link WorkerEntry#currentTaskId} (registering the worker, with an
-     * {@code "unknown"} address, if it has not sent a heartbeat yet).
+     * Numbers a worker's request for a task as it arrives, before the master looks for a task
+     * for it. A worker sends its next request only once the previous one has been answered or
+     * has timed out on its side, so a newer request of the same worker means that nobody waits
+     * for the answer to the older ones any more ({@link #isGivenUp}).
+     *
+     * <p>The numbers come from one counter shared by all workers, so they say which of two
+     * requests arrived later, not how many requests a worker has sent.
+     *
+     * @param workerId the worker that asks for a task
+     * @return the number of the request, for {@link #isGivenUp} and {@link #handOut}
+     */
+    protected final long requested(String workerId) {
+        long request = requestCounter.incrementAndGet();
+        latestRequests.merge(workerId, request, Math::max);
+        return request;
+    }
+
+    /**
+     * Whether a worker has given a request for a task up: it has sent a newer one since, typically
+     * because this one did not get an answer in time while the master was busy. Its answer would
+     * go nowhere, so the master neither creates a task for it, nor waits in the long-poll, nor
+     * hands it a task ({@link #handOut}).
+     *
+     * @param workerId the worker that sent the request
+     * @param request  the number {@link #requested} gave the request
+     * @return {@code true} if the worker has sent a newer request since this one
+     */
+    protected final boolean isGivenUp(String workerId, long request) {
+        Long latest = latestRequests.get(workerId);
+        return latest != null && latest > request;
+    }
+
+    /**
+     * Hands a task to a worker's request: puts it in {@link #inFlightTasks} and makes it the
+     * worker's {@link WorkerEntry#currentTaskId} (registering the worker, with an
+     * {@code "unknown"} address, if it has not sent a heartbeat yet), unless the worker has given
+     * the request up ({@link #isGivenUp}). The check and the hand-out are one atomic step for that
+     * worker, so a request that is given up at that very moment either gets the task, which the
+     * worker's newer request then takes back as below, or does not.
+     *
+     * <p>A request that has been given up gets nothing: the task goes back to
+     * {@link #pendingTaskQueue} for another request, without counting as a failed evaluation, and
+     * the worker's newer request is served as usual. So a request served late, after the newer
+     * one of the same worker, never takes back the task the worker is evaluating.
      *
      * <p>A worker holds one task at a time. If the worker's previous task is still in flight, the
-     * worker asked for a new one without its result or error ever arriving (the request was lost
-     * on the way, timed out, or the worker restarted under the same id), so nothing will ever
-     * complete that task: it is requeued at once, without counting as a failed evaluation. Each
-     * concurrent evaluation slot therefore needs its own {@code workerId}; two slots sharing one
-     * keep taking each other's tasks back, which costs evaluations (never results).
+     * worker asked for a new one without its result or error ever arriving (the answer that
+     * carried the task was lost on the way or came after the worker had given the request up, or
+     * the worker restarted under the same id), so nothing will ever complete that task: it is
+     * requeued at once, without counting as a failed evaluation. Each concurrent evaluation slot
+     * therefore needs its own {@code workerId}; two slots sharing one keep taking each other's
+     * tasks back and turning each other's waiting requests into empty answers, which costs
+     * evaluations (never results).
+     *
+     * <p>Once the master needs no more results ({@link #needsNoMoreResults()}) a task that goes
+     * back is dropped instead of requeued, since nobody would hand it out again.
+     *
+     * @param workerId the identifier of the worker that asked for the task
+     * @param request  the number {@link #requested} gave the request
+     * @param task     the task, taken from {@link #pendingTaskQueue} or just created
+     * @return {@code true} if the request got the task; {@code false} if the worker had given the
+     *         request up, and the task went back to the queue
+     */
+    protected final boolean handOut(String workerId, long request, T task) {
+        long taskId = task.getIdentifier();
+        boolean[] handed = {false};
+        long[] previous = {-1L};
+        workerRegistry.compute(workerId, (id, entry) -> {
+            if (isGivenUp(workerId, request)) return entry;  // nobody waits for this answer
+            if (entry == null) entry = new WorkerEntry(workerId);
+            previous[0] = entry.currentTaskId;
+            inFlightTasks.put(taskId, task);
+            entry.currentTaskId = taskId;
+            entry.lastSeen = Instant.now();
+            handed[0] = true;
+            return entry;
+        });
+        if (!handed[0]) {
+            giveBack(task, "worker " + workerId + " gave up the request it was for", false);
+            return false;
+        }
+        if (previous[0] >= 0 && previous[0] != taskId) {
+            T lost = inFlightTasks.remove(previous[0]);
+            if (lost != null) {
+                giveBack(lost, "worker " + workerId
+                        + " asked for a new task without reporting this one (its result or error was lost)", true);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Hands a task to a worker as {@link #handOut} does for the worker's newest request: the task
+     * is always handed out, whether or not the worker has sent other requests since, and the
+     * worker's previous task, if still in flight, goes back to the queue.
+     *
+     * <p>The bundled masters number their requests ({@link #requested}) and call
+     * {@link #handOut}, which gives nothing to a request its worker has given up; a subclass that
+     * writes its own {@code claimNextTask} should do the same.
      *
      * @param workerId the identifier of the worker that receives the task
      * @param task     the task handed out
      */
     protected final void recordDispatch(String workerId, T task) {
+        handOut(workerId, Long.MAX_VALUE, task);  // no request is newer than this one
+    }
+
+    /**
+     * Puts a task that has left flight without an outcome, or never entered it, back in
+     * {@link #pendingTaskQueue}, without counting a failed evaluation. Once the master needs no
+     * more results ({@link #needsNoMoreResults()}) it is dropped instead, and the failures recorded
+     * for it are forgotten, since nobody would hand it out again.
+     *
+     * @param task   the task
+     * @param reason why it goes back, for the log
+     * @param lost   whether the task went somewhere and nobody will report it (logged as a
+     *               warning), rather than never having reached its worker
+     */
+    private void giveBack(T task, String reason, boolean lost) {
         long taskId = task.getIdentifier();
-        inFlightTasks.put(taskId, task);
-        long[] previous = {-1L};
-        workerRegistry.compute(workerId, (id, entry) -> {
-            if (entry == null) entry = new WorkerEntry(workerId);
-            previous[0] = entry.currentTaskId;
-            entry.currentTaskId = taskId;
-            entry.lastSeen = Instant.now();
-            return entry;
-        });
-        if (previous[0] >= 0 && previous[0] != taskId) {
-            T lost = inFlightTasks.remove(previous[0]);
-            if (lost != null) {
-                Log.warn("[task-" + previous[0] + "] Requeued — worker " + workerId
-                        + " asked for a new task without reporting this one (its result or error was lost)");
-                pendingTaskQueue.add(lost);
-            }
+        if (needsNoMoreResults()) {
+            taskFailures.forget(taskId);
+            Log.info("[task-" + taskId + "] Dropped — " + reason + "; the run needs no more results");
+        } else if (lost) {
+            Log.warn("[task-" + taskId + "] Requeued — " + reason);
+            pendingTaskQueue.add(task);
+        } else {
+            Log.info("[task-" + taskId + "] Requeued — " + reason);
+            pendingTaskQueue.add(task);
         }
     }
 
@@ -662,6 +890,7 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
             });
             WorkerEntry deadWorker = removed[0];
             if (deadWorker == null) continue;
+            latestRequests.remove(workerId);
             evicted++;
             Log.warn("Worker timeout: " + deadWorker.workerId + " (last seen: " + deadWorker.lastSeen + ")");
             long taskId = deadWorker.currentTaskId;
@@ -1225,8 +1454,9 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      * <p>Without this call the REST server's threads keep the JVM alive after {@code main}
      * returns, so a program had to end with {@link System#exit}; with it, the JVM exits on its
      * own once the program's threads finish. Repeated calls do nothing. The master cannot be
-     * restarted, and the static facade of the REST layer is not reset, so start a new run in a
-     * new JVM.
+     * restarted. Once this method has returned, another master can be created in the same JVM:
+     * it takes this one's place in the REST layer, which forgets this run (see
+     * {@link #AbstractMaster(String, int)}). Until then, creating another master throws.
      */
     public void shutdown() {
         if (!shutDown.compareAndSet(false, true)) {
@@ -1238,15 +1468,19 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
         } catch (RuntimeException e) {
             finished = false;  // a stopping condition that cannot be evaluated: stop to be safe
         }
-        if (!finished) {
-            requestStop();
+        try {
+            if (!finished) {
+                requestStop();
+            }
+            deleteMasterEndpointFile();
+            if (restServer != null) {
+                restServer.close();
+                Log.info("REST server closed");
+            }
+            MasterFacade.stopStatusFileWriter();
+        } finally {
+            closed = true;  // another master may now take the REST layer
         }
-        deleteMasterEndpointFile();
-        if (restServer != null) {
-            restServer.close();
-            Log.info("REST server closed");
-        }
-        MasterFacade.stopStatusFileWriter();
     }
 
     // ── WorkerEntry inner class ───────────────────────────────────────────────
@@ -1281,7 +1515,7 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
         /**
          * Identifier of the task currently held by this worker, or {@code -1} if the
          * worker is idle (not evaluating anything). Set to the task ID when a task is
-         * dispatched ({@link AbstractMaster#recordDispatch}, called by
+         * dispatched ({@link AbstractMaster#handOut}, called by
          * {@link SteadyStateMaster#claimNextTask} and {@link GenerationalMaster#claimNextTask})
          * and reset to {@code -1} when the task leaves the in-flight map: its result is accepted
          * ({@link AbstractMaster#submitResult(long, String, Consumer)}) or its evaluation fails

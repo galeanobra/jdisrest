@@ -99,6 +99,14 @@ public class TaskController {
      * the queue, without counting as a failed evaluation. Each concurrent evaluation
      * slot therefore needs its own {@code workerId}.
      *
+     * <p>The master numbers the requests of each worker as they arrive. A worker that
+     * asks again has given its earlier requests up (they timed out on its side while
+     * the master was busy), so a request that is still being served when a newer one
+     * of the same worker arrives gets nothing: no task is created for it, it leaves
+     * the long-poll with {@code 204} as soon as the master notices, and a task it
+     * obtains all the same goes back to the queue for another request. Nobody reads
+     * those answers.
+     *
      * <p>Response codes:
      * <ul>
      *   <li>{@code 200 OK} — task payload returned; worker should evaluate and call
@@ -107,7 +115,8 @@ public class TaskController {
      *       master is not ready to hand out tasks yet (it is still building its initial
      *       state); the worker should wait a few seconds and ask again (the bundled
      *       workers wait 5 s). A request that was already being served when the run was
-     *       stopped or ended gets it too, and the next one {@code 410}.</li>
+     *       stopped or ended gets it too, and the next one {@code 410}; so does a request
+     *       whose worker has sent a newer one (see above).</li>
      *   <li>{@code 410 Gone} — the algorithm has finished; worker should shut
      *       down.</li>
      *   <li>{@code 500 Internal Server Error} — the claimed task could not be serialized

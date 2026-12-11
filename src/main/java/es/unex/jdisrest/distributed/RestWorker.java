@@ -13,8 +13,10 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -77,7 +79,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * thread). A failed exchange is a transport failure or timeout, an HTTP status the protocol
  * does not define for that call (a {@code 5xx}, a {@code 401}, ...), or a task without a
  * usable {@code taskId}; a failed heartbeat is one that cannot be delivered or is answered with
- * a status other than {@code 2xx}. The answers the protocol defines are not failures:
+ * a status other than {@code 2xx}. One timeout is not a failure: a {@code GET /next} that the
+ * master took but has not answered when its read timeout expires. The master is then busy, for
+ * instance creating tasks for many workers that asked at once, not gone, so the worker asks
+ * again at once, neither counting a failure nor resetting the count; whether the master is
+ * still alive is up to the heartbeat. A connection that is refused or not made in time is
+ * still a failure. The answers the protocol defines are not failures:
  * {@code 204} and {@code 410} on {@code GET /next}, and {@code 404} (the master no longer
  * expects the result) and the rejections {@code 400}, {@code 413}, {@code 415} and {@code 422}
  * (the master has already handled the failure: it requeued or discarded the task or, once the
@@ -106,6 +113,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * task handed out; used fixed timeouts; and,
  * when {@link #run()} was called again, looped on the closed client until the error limit
  * instead of throwing.
+ *
+ * <h2>Changes in 1.3.1</h2>
+ * Earlier versions counted a {@code GET /next} that timed out as a failed exchange, so a master
+ * that took more than four minutes to hand out tasks lost its workers although it was alive.
  *
  * @param <S> type of the solutions the local problem builds
  * @author Jesús Galeano Brajones (Universidad de Extremadura)
@@ -304,7 +315,19 @@ public class RestWorker<S extends Solution<?>> implements Closeable {
         int consecutiveFailedTasks = 0;  // tasks in a row that failed or whose result was rejected
         while (!masterDead && !closed) {
             try {
-                Map<String, Object> task = requestNextTask();
+                Map<String, Object> task;
+                try {
+                    task = requestNextTask();
+                } catch (HttpConnectTimeoutException e) {
+                    throw e;  // no connection made: a failed exchange
+                } catch (HttpTimeoutException e) {
+                    // The master took the request but has not answered it in time: it is busy,
+                    // not gone. Ask again at once, neither counting a failure nor clearing the
+                    // count; the heartbeat thread tells whether the master is still alive.
+                    Log.warn("Worker " + workerId + ": no answer to GET /next within "
+                            + timings.nextTaskTimeout().toSeconds() + " s — the master is busy, asking again");
+                    continue;
+                }
 
                 if (task == null) {
                     // No work available yet — back off briefly before retrying.

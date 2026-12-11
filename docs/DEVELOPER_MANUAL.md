@@ -37,6 +37,7 @@ language capable of making HTTP requests).
 9. [Changes in 1.2](#9-changes-in-12)
 10. [Changes in 1.2.1](#10-changes-in-121)
 11. [Changes in 1.3](#11-changes-in-13)
+12. [Changes in 1.3.1](#12-changes-in-131)
 
 ---
 
@@ -205,6 +206,7 @@ Composite problem with an integer, a real and a binary segment:
 }
 ```
 
+- `taskId`: the task's identifier, an opaque non-negative integer to send back in the path of `/result` or `/error`. Identifiers are unique within a run, but a run does not start at 0: the bundled masters start at a random value (below 2^40 for a steady-state master, below 2^30 for a generational one), so that a late result of a task of an earlier run, sent to a new master on the same host and port, names no task of the new run and gets `404`. They stay below 2^53, so a client that reads JSON numbers as doubles (MATLAB's `jsondecode`, JavaScript) reads them exactly; it should still print them as integers (`%d`, `num2str`), not in exponent notation.
 - `variables`: flat vector of numbers. Integer variables travel as JSON integers (`5`), real variables as JSON floats (`5.0`), and a binary variable (a `BinarySet`) as one JSON integer `0` or `1` per bit of its length, bit 0 first: `[1, 0, 1]` is the variable a trace writes as `101` (section 7.7). For `CompositeSolution` it is the concatenation of the segments `[seg0 | seg1 | ...]`.
 - `segmentSizes`: **only present for composite problems**: number of values in each segment (the bits of a binary segment), so the worker can reconstruct the boundaries.
 - `encoding`: `"double"` when every variable is real, `"binary"` when every variable is binary, `"mixed"` when a composite mixes segments of different encodings. **Absent means every variable is an integer**, so it is always present when a variable is binary.
@@ -237,7 +239,7 @@ The Python worker hands its evaluators a vector that does this itself, with `seg
 
 A binary variable takes about two or three bytes of JSON per bit, so a result that sends a million repaired bits back stays far below the 16 MiB limit of a request body (section 5). Earlier workers and binary tasks: a `RestWorker` of 1.2 compares `encoding` with the solution of its own problem and reports the task through `POST /error` (it does not support a binary solution, and an integer one of the same length has another encoding), so it never evaluates bits as integers; one of 1.0 or 1.1 checks no layout at all, for any encoding, so use a `RestWorker` of this version for a binary problem. The Python worker of 1.2 hands the bits to its evaluator as ints, as this one does (section 4.2).
 
-The client's read timeout must be **greater than the 30 s long-poll** (both bundled workers wait 40 s). A poll that times out on the client while the master hands it a task leaves that task in flight until the worker's next request requeues it.
+The client's read timeout must be **greater than the 30 s long-poll** (both bundled workers wait 40 s). A request that times out on the client does not mean that the master is gone: the master answers an empty long-poll within 30 s, so a request still unanswered at 40 s has been taken but not served, typically because the master is busy creating tasks for many workers that asked at once. The bundled workers then ask again at once and do not count the timeout towards dead-master detection (sections 4.1 and 4.2); the heartbeats tell whether the master is alive. The master numbers the task requests of each worker as they arrive. A request whose worker has sent a newer one has been given up: it creates no task, and a task it gets all the same goes back to the queue (it is dropped once the master needs no more results) while the newer request is served as usual (sections 7.3 and 7.5).
 
 ### 2.3 `POST /api/v1/tasks/{taskId}/result`
 
@@ -548,7 +550,7 @@ public class SphereWorker {
 
 `RestWorker` automatically handles:
 - A heartbeat thread every 15 s in parallel with evaluation. A heartbeat that fails (a network error, or an answer other than `2xx`) is retried after 5 s.
-- Dead-master detection: 5 failed exchanges in a row in the main loop, or 3 failed heartbeats in a row, and the worker shuts down cleanly. A failed exchange is a network error or a timeout, an answer the protocol does not define for that call (a `5xx`, a `401`, ...) or a task without a usable `taskId`; the worker waits 10 s after one. The count starts again only on a `204` or when the master answers the report of a task (`2xx`, `404`, `400`, `413`, `415` or `422` to its result or error), not when a task is merely handed out, so a master that serves tasks but fails every result stops the worker too.
+- Dead-master detection: 5 failed exchanges in a row in the main loop, or 3 failed heartbeats in a row, and the worker shuts down cleanly. A failed exchange is a network error or a timeout, an answer the protocol does not define for that call (a `5xx`, a `401`, ...) or a task without a usable `taskId`. A `GET /next` that the master took but has not answered within its 40 s is not one (section 2.2): the master is busy, so the worker asks again at once, and the count neither grows nor starts again; a connection that is refused or not made within 10 s is one; the worker waits 10 s after one. The count starts again only on a `204` or when the master answers the report of a task (`2xx`, `404`, `400`, `413`, `415` or `422` to its result or error), not when a task is merely handed out, so a master that serves tasks but fails every result stops the worker too.
 - Timeouts derived from `es.unex.jdisrest.util.Timings`: `GET /next` waits for the long-poll plus 10 s (40 s), a heartbeat a third of the heartbeat interval (5 s); a result or error report waits 15 s and a connection 10 s.
 - Any supported encoding. Before the received vector is written into `problem.createSolution()`, the layout the master announces (`segmentSizes`, `encoding`, `segmentEncodings`, `bitsPerVariable`, section 2.2) is compared with that solution's: a worker whose problem builds another kind of solution (other segment boundaries, a flat solution for a composite one, real variables for integer ones, binary variables of other lengths) reports the task through `POST /error` instead of evaluating misaligned values. The vector is then written through `SolutionVariables.apply()`, which splits composite solutions by segment and converts every value to the type of the destination variable; the bits of a binary variable go into a new `BinarySet` of the length the problem gives it, so `evaluate()` gets the `BinarySolution` it would get from a local run. The evaluation must keep that layout: one that replaces a variable with a `BinarySet` of another length is reported through `POST /error` (`the evaluation changed the layout of the solution: bitsPerVariable [3, 5] before it, [5, 3] after`), since the master would split the returned bits as before.
 - Failed and unusable tasks. Once the task id is known, everything that keeps a task from being evaluated is reported through `POST /error`, so the master requeues the task at once (or discards it after the failure limit, section 2.3), and the worker moves on: an unreadable `variables` list, a layout mismatch, a vector that does not fit the solution, an exception from `createSolution()` or `evaluate()` (logged at ERROR with its stack trace), a layout changed by `evaluate()`, and a `NaN` or infinite objective, constraint or changed variable. After two or more failed tasks in a row (rejected results included), the worker waits 5 s before asking for the next one.
@@ -626,7 +628,7 @@ Before posting, the client converts objectives and constraints to plain floats (
 
 `run()` blocks until the run finishes, the master is lost or the worker is interrupted, and returns which: `"finished"` (the master answered `410`, because the run finished or was stopped; or, for a worker created from an endpoint file, the master stopped answering and the file is gone or names another master, because the master shut down), `"master-lost"` or `"interrupted"` (also `Worker.FINISHED`, `Worker.MASTER_LOST` and `Worker.INTERRUPTED`). The same `Worker` can run again once `run()` has returned, one run at a time: a second `run()` while one is in progress raises `RuntimeError`.
 
-Failures are handled as in `RestWorker`. An evaluator exception is reported through `/error` as `Type: message`, and its traceback is logged. The master is given up as lost after 5 failed requests in a row (network errors, and answers the protocol does not define: a `5xx`, another `4xx`, a `2xx` other than `200` to a task request, or a task without an integer `taskId`) or 3 failed heartbeats in a row; the request count starts again only on a `204` or when the master answers the report of a task (`2xx`, `404`, `400`, `413`, `415` or `422`). Heartbeats go every 15 s on their own HTTP session; a failed one (a network error or an answer other than `2xx`) is logged as a warning and retried after 5 s. The differences from `RestWorker`:
+Failures are handled as in `RestWorker`. An evaluator exception is reported through `/error` as `Type: message`, and its traceback is logged. The master is given up as lost after 5 failed requests in a row (network errors, and answers the protocol does not define: a `5xx`, another `4xx`, a `2xx` other than `200` to a task request, or a task without an integer `taskId`; a task request that the master took but has not answered within `Worker.REQUEST_TIMEOUT`, 40 s, is not one, and the worker asks again at once, as `RestWorker` does) or 3 failed heartbeats in a row; the request count starts again only on a `204` or when the master answers the report of a task (`2xx`, `404`, `400`, `413`, `415` or `422`). Heartbeats go every 15 s on their own HTTP session; a failed one (a network error or an answer other than `2xx`) is logged as a warning and retried after 5 s. The differences from `RestWorker`:
 
 - Back-off: from the second failed evaluation in a row, the Python worker waits before asking for the next task, 1 s and then twice as long after each further failure, at most 60 s (`Worker.EVAL_ERROR_DELAY`, `Worker.MAX_EVAL_ERROR_DELAY`); a successful evaluation resets it, and rejected results do not count, but repaired variables the worker refuses itself before sending them (a value that is not a bit, a vector of another length) are failed evaluations and do. `RestWorker` waits a fixed 5 s after two or more failed tasks in a row, rejected results included.
 - A result that does not get through (a network error, or an answer outside the list above) is reported by the Python worker through `/error`, best-effort, as `result not delivered: <Type: message>`, which counts as a failed evaluation of the task if the master still has it in flight (a result that did arrive has taken it out). `RestWorker` sends nothing: the master requeues the task, without counting a failure, when the worker asks for its next one (section 2.2).
@@ -670,9 +672,20 @@ function sphere_worker(masterUrl, workerId)
     start(hbTimer);
 
     MAX_ERRORS = 5; consecutiveErrors = 0;
+    NEXT_TIMEOUT = 40;   % seconds; more than the master's 30 s long-poll (section 2.2)
     while true
         try
-            [task, status] = request_next_task(masterUrl, workerId);
+            t0 = tic;
+            try
+                [task, status] = request_next_task(masterUrl, workerId, NEXT_TIMEOUT);
+            catch e
+                % Refused or unreachable: an error. No answer in time: the master took
+                % the request and is busy, not gone, so ask again without counting it.
+                if toc(t0) < NEXT_TIMEOUT - 1, rethrow(e); end
+                fprintf('[%s] No task within %d s: the master is busy, asking again.\n', ...
+                        workerId, NEXT_TIMEOUT);
+                continue
+            end
             switch status
                 case 204, consecutiveErrors = 0; pause(5); continue
                 case 410, fprintf('[%s] Algorithm finished.\n', workerId); break
@@ -699,10 +712,10 @@ function sphere_worker(masterUrl, workerId)
     stop(hbTimer); delete(hbTimer);
 end
 
-function [task, statusCode] = request_next_task(masterUrl, workerId)
+function [task, statusCode] = request_next_task(masterUrl, workerId, timeout)
     import matlab.net.http.*, import matlab.net.*
     uri = URI([masterUrl '/api/v1/tasks/next?workerId=' workerId]);
-    resp = RequestMessage('GET').send(uri, HTTPOptions('ResponseTimeout', 40));
+    resp = RequestMessage('GET').send(uri, HTTPOptions('ResponseTimeout', timeout));
     statusCode = double(resp.StatusCode);
     task = []; if statusCode == 200, task = resp.Body.Data; end
 end
@@ -753,7 +766,7 @@ Or as a non-interactive script:
 matlab -nodisplay -nosplash -r "sphere_worker('http://10.0.0.1:55000','worker-matlab-01'); exit"
 ```
 
-`double(task.variables)` works for every encoding: `jsondecode` already delivers integers, reals and bits as doubles, and `logical(x(i:j))` turns the bits of a binary variable into a mask (section 2.2 shows how to find where each variable starts). Send repaired bits back as numbers, `double(mask)`: `jsonencode` writes a logical array as `true` and `false`, which the master refuses with `400`. Two things to watch: `jsonencode` turns `NaN` into `null`, which the master rejects with `422` (map non-finite objectives to a finite penalty before `submit_result`), and a `422`, `400`, `413` or `415` response means the task was requeued, or discarded after the failure limit (neither after a stop or the end of the run, section 2.3): `submit_result` above logs the reason and returns, so the loop continues with the next task instead of counting it as a connection error. The error count starts again after a `204` or an answered result, not when a task arrives, as in the bundled workers (section 4.1). The worker id must be unique among the workers of the run (section 2.1); the default above is a random one.
+`double(task.variables)` works for every encoding: `jsondecode` already delivers integers, reals and bits as doubles, and `logical(x(i:j))` turns the bits of a binary variable into a mask (section 2.2 shows how to find where each variable starts). Send repaired bits back as numbers, `double(mask)`: `jsonencode` writes a logical array as `true` and `false`, which the master refuses with `400`. Two things to watch: `jsonencode` turns `NaN` into `null`, which the master rejects with `422` (map non-finite objectives to a finite penalty before `submit_result`), and a `422`, `400`, `413` or `415` response means the task was requeued, or discarded after the failure limit (neither after a stop or the end of the run, section 2.3): `submit_result` above logs the reason and returns, so the loop continues with the next task instead of counting it as a connection error. The error count starts again after a `204` or an answered result, not when a task arrives, as in the bundled workers (section 4.1). A task request that gets no answer within its 40 s is not counted at all, also as in the bundled workers: the master has taken it and is busy (section 2.2). The skeleton tells that case apart by the time the request took, since a refused connection fails at once and one that cannot be made fails at the 10 s connect timeout of `HTTPOptions`. The worker id must be unique among the workers of the run (section 2.1); the default above is a random one.
 
 ---
 
@@ -798,7 +811,9 @@ The constructor starts the REST server and returns once it accepts connections. 
 
 `MasterFacade.init(maxEvals, statusFileIntervalSec)` starts the periodic `status.json` writer and records the start time for progress/ETA computation. Call it right before `algo.run()`. To change the failure limit of section 2.3, call `algo.setMaxTaskFailures(n)` before `run()` as well.
 
-**Shutting down.** `algo.shutdown()` ends the master once its result has been written: it stops the run if it is still going (as `POST /api/v1/stop` does), deletes the `.master-endpoint` it wrote (unless another master has replaced the file since), closes the REST server at once (requests being served are cut off, and the workers get connection errors and stop, section 4), and makes the `status.json` writer write a last snapshot, with `"finished": true`, and stop. It takes about 2 s, a few seconds more while requests such as the long-polls of idle workers are still open (they are cut off without an error in the log), and further calls do nothing. Without it the REST server keeps the JVM alive after `main` returns, which is why programs written for jdisrest 1.1 end with `System.exit`; they still work, but leave `.master-endpoint` behind and `status.json` at its last periodic write. Call it from the program's own thread, not from a REST handler (such as `onTaskDiscarded`). A master cannot be restarted, and the static state of `MasterFacade` is never reset, so run one master per JVM.
+**Shutting down.** `algo.shutdown()` ends the master once its result has been written: it stops the run if it is still going (as `POST /api/v1/stop` does), deletes the `.master-endpoint` it wrote (unless another master has replaced the file since), closes the REST server at once (requests being served are cut off, and the workers get connection errors and stop, section 4), and makes the `status.json` writer write a last snapshot, with `"finished": true`, and stop. It takes about 2 s, a few seconds more while requests such as the long-polls of idle workers are still open (they are cut off without an error in the log), and further calls do nothing. Without it the REST server keeps the JVM alive after `main` returns, which is why programs written for jdisrest 1.1 end with `System.exit`; they still work, but leave `.master-endpoint` behind and `status.json` at its last periodic write. Call it from the program's own thread, not from a REST handler (such as `onTaskDiscarded`). A master cannot be restarted.
+
+**One master at a time.** The REST servers of a JVM reach their master through a static facade (`MasterFacade`), so a JVM serves one master at a time. While a master has not been shut down, the constructor of another one, of any kind and on any port, throws `IllegalStateException` before it starts a server: `Another master is still active in this JVM: <class> serving <url>. The REST layer serves one master at a time: call shutdown() on that master before creating another, or run each master in a JVM of its own.` Once `shutdown()` has returned, another master can be built in the same JVM, for instance to run several algorithms one after another: it takes the place of the first, says so with a warning (`This JVM already ran a master (<class> serving <url>), which has been shut down; this master takes its place in the REST layer, with counters and status.json of its own`), and the facade forgets the first run, its counters, budget, start time, `status.json` writer and configuration handler. Call `MasterFacade.init` again for the new run, and `MasterFacade.setConfigurationHandler` if it has one. The workers of the first run stop after a few failed requests (section 4); until then, a new master on the same port would serve them, and they would evaluate its tasks with the problem of the first run, so give it another port (`0` picks a free one) unless both runs solve the same problem. A master whose constructor throws after the REST server has started, in a subclass of your own, keeps the REST layer, and its server, until the JVM ends, since nothing can shut it down: check the arguments before calling `super`. Up to jdisrest 1.3.0 a second master only logged a warning, and the facade could keep serving the first one: a generational master built after a steady-state one sent its workers away with `410` and waited forever for its first generation.
 
 **Server settings.** The `.master-endpoint` file (`AbstractMaster.ENDPOINT_FILE_NAME`, `{"host":"10.0.0.1","port":8080,"url":"http://10.0.0.1:8080"}`, with an IPv6 address in brackets in the `url`) and `status.json` go to the folder named by the system property `jdisrest.dataPath` (the working directory by default), which is created if it does not exist. The REST server starts with these Spring properties as defaults:
 
@@ -1217,7 +1232,10 @@ host=$(ip -4 route get 8.8.8.8 2>/dev/null \
     | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)
 [[ -n "$host" ]] || host=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 [[ -n "$host" ]] || host=$(hostname)
-port=$((RANDOM % 10000 + 50000))
+# A port above Linux's ephemeral range (32768-60999 by default, see
+# /proc/sys/net/ipv4/ip_local_port_range), from which the node picks the local ports of its
+# outgoing connections: a port in that range may be taken, and the master would not start.
+port=$((61000 + RANDOM % 4000))
 
 # A stale endpoint file would send the workers to a master that is gone.
 rm -f "$RUN_DIR/.master-endpoint"
@@ -1314,12 +1332,14 @@ initProgress()                          (from now on isReady() is true)
 TaskController.getNextTask():           [virtual thread]
   → 410 if finished or stopped
 claimNextTask(workerId)
+  → request = requested(workerId)       (numbered as it arrives)
   → null (204) until isReady(), and once a stop is requested or the loop has ended
   ← pendingTaskQueue.poll()
-  → if empty and still running: createNewTask()
+  → if empty, still running and not given up: createNewTask()
     (two children: one returned, the spare queued)
-  → if still nothing: pendingTaskQueue.poll(30s)
-  → recordDispatch(workerId, task):
+  → if still nothing and not given up: pendingTaskQueue.poll(30s)
+  → handOut(workerId, request, task):
+      if the worker has sent a newer request: task back to the queue, null (204)
       inFlightTasks.put(taskId, task)
       workerRegistry[workerId].currentTaskId = taskId
       (the worker's previous task, if still in flight, is requeued)
@@ -1381,6 +1401,8 @@ return Mono.fromCallable(() -> {
 
 `SteadyStateMaster.claimNextTask()` first takes a queued task or creates one (section 7.5), so a steady-state worker practically never waits; the long-poll, `pendingTaskQueue.poll(timeout, SECONDS)` for up to 30 s, is only a fallback for when no task can be created. `GenerationalMaster.claimNextTask()` always long-polls, because only `submitTasks()` fills its queue. If no task arrives in that time, the method returns `null` → the controller responds `204`. Both return `null` at once, without a long-poll, while the master is not ready (`204`, ask again). Once it needs no more results (a stop or, for `SteadyStateEvolutionaryAlgorithm`, the end of the run) they return `null` at once and drop a task obtained meanwhile: the worker gets `204`, then `410` on its next request.
 
+Both number each request as it arrives (`requested(workerId)`, one counter for all workers). A worker sends its next request only once the previous one has been answered or has timed out on its side, so a newer request of the same worker means that nobody waits for the answer to the older ones: they have been given up (`isGivenUp(workerId, request)`). That happens when the master is slow to serve, typically while it creates tasks for many workers that asked at once, and the workers' 40 s run out. A request given up creates no task and skips the long-poll, and a task it obtains all the same, from the queue or from the long-poll, goes back to the queue through `handOut(workerId, request, task)`, which checks and hands out in one atomic step for that worker. The worker's newer request is served as usual. Without the numbers, the older request would take a task that nobody receives, which would stay in flight until the worker's next request took it back; and if it were served after the newer request, it would also take back the task the worker is evaluating, wasting that evaluation. A subclass that writes its own `claimNextTask` should number its requests and call `handOut` too; `recordDispatch(workerId, task)`, which earlier versions called, still hands a task out, as to the worker's newest request.
+
 ### 7.4 Watchdog
 
 `WatchdogScheduler` runs every 30 s (`Timings.WATCHDOG_INTERVAL_MS`) via `@Scheduled`:
@@ -1392,35 +1414,36 @@ public void checkDeadWorkers() {
 }
 ```
 
-`requeueOrphanTasks()` looks for workers whose `lastSeen` (their last heartbeat, task request or accepted result) exceeds the threshold, moves their tasks from `inFlightTasks` back to `pendingTaskQueue`, and removes the worker from the registry. After a stop or the end of the run it drops those tasks instead, since nobody would hand them out, and logs `Dropping task 42 from dead worker w-07 — the run needs no more results`. Each removal is one atomic step, so a worker whose heartbeat or request lands at that moment is either kept or registered afresh, never removed together with a task it has just been given. When it removes workers, the master logs `Watchdog: N worker(s) removed. Active workers: ... | Pending tasks: ... | In-flight tasks: ...`. If the original worker delivers the task before another worker has claimed it, it receives a `404` and should log a warning without retrying; once another worker holds the task (same id), the late result is accepted and the second worker's result gets the `404`. A `POST /error` (or a result rejected with `422`) that the original worker sends after another worker has claimed the task is ignored (section 2.4), so it cannot count against the new dispatch; a result rejected with `400`, `413` or `415` counts whoever sent it (section 2.3). These requeues do not count towards the failure limit of section 2.3, because a worker can die for reasons unrelated to its task (a preempted SLURM job, an evicted HTCondor job). A task whose evaluation itself kills the worker is therefore retried without limit, one watchdog timeout each time.
+`requeueOrphanTasks()` looks for workers whose `lastSeen` (their last heartbeat, task request or accepted result) exceeds the threshold, moves their tasks from `inFlightTasks` back to `pendingTaskQueue`, and removes the worker from the registry. After a stop or the end of the run it drops those tasks instead, since nobody would hand them out, and logs `Dropping task 42 from dead worker w-07 — the run needs no more results`. Each removal is one atomic step, so a worker whose heartbeat or request lands at that moment is either kept or registered afresh, never removed together with a task it has just been given. When it removes workers, the master logs `Watchdog: N worker(s) removed. Active workers: ... | Pending tasks: ... | In-flight tasks: ...`, and forgets the numbers of their requests (section 7.3), so they do not pile up over a long run with many short-lived workers. If the original worker delivers the task before another worker has claimed it, it receives a `404` and should log a warning without retrying; once another worker holds the task (same id), the late result is accepted and the second worker's result gets the `404`. A `POST /error` (or a result rejected with `422`) that the original worker sends after another worker has claimed the task is ignored (section 2.4), so it cannot count against the new dispatch; a result rejected with `400`, `413` or `415` counts whoever sent it (section 2.3). These requeues do not count towards the failure limit of section 2.3, because a worker can die for reasons unrelated to its task (a preempted SLURM job, an evicted HTCondor job). A task whose evaluation itself kills the worker is therefore retried without limit, one watchdog timeout each time.
 
 ### 7.5 Steady-state synchronization
 
 `SteadyStateMaster.claimNextTask()` uses double-checking with `synchronized` to prevent two concurrent requests from generating duplicate tasks:
 
 ```java
+long request = requested(workerId);                  // numbered as it arrives (section 7.3)
 if (needsNoMoreResults() || !isReady()) return null; // 410 on the next request, or 204 until ready
 T task = pendingTaskQueue.poll();
-if (task == null && stoppingConditionIsNotMet()) {
+if (task == null && !isGivenUp(workerId, request) && stoppingConditionIsNotMet()) {
     synchronized (taskCreationLock) {
-        task = pendingTaskQueue.poll();              // another thread may have queued a spare
-        if (task == null && stoppingConditionIsNotMet()) {
-            task = createNewTask();
+        if (!isGivenUp(workerId, request)) {         // the worker may have asked again meanwhile
+            task = pendingTaskQueue.poll();          // another thread may have queued a spare
+            if (task == null && stoppingConditionIsNotMet()) {
+                task = createNewTask();
+            }
         }
     }
 }
-if (task == null) {
+if (task == null && !isGivenUp(workerId, request)) {
     task = pendingTaskQueue.poll(timeoutSeconds, TimeUnit.SECONDS);   // long-poll fallback
 }
-if (task != null && needsNoMoreResults()) {
-    task = null;                                     // a stop or the end arrived meanwhile
+if (task == null || needsNoMoreResults()) {
+    return null;                                     // nothing, or a stop or the end arrived meanwhile
 }
-if (task != null) {
-    recordDispatch(workerId, task);                  // in flight; the worker's previous task is requeued
-}
+return handOut(workerId, request, task) ? task : null;  // in flight, unless given up meanwhile
 ```
 
-Tasks are therefore created on the virtual threads of the REST handlers, one at a time under `taskCreationLock`, while the algorithm thread processes results.
+Tasks are therefore created on the virtual threads of the REST handlers, one at a time under `taskCreationLock`, while the algorithm thread processes results. When many workers ask at once, their requests queue up for the lock, and those that wait longer than their workers' 40 s are given up by the time they get it: they create nothing, so the master does not fall further behind creating tasks nobody receives.
 
 **Readiness.** The REST server answers from the moment the constructor starts it, but the algorithm can only serve workers once `run()` has built its initial state. `isReady()` (in `AbstractMaster`, `true` by default) tells the REST layer when that is: while it is `false`, `claimNextTask` hands out nothing (`204`), `isFinished()` is `false` without consulting the stopping condition unless a stop was requested, `GET /api/v1/status` and `status.json` report the run as running, and `POST /api/v1/config` answers `503`. `SteadyStateEvolutionaryAlgorithm` returns `false` from its constructor until `initProgress()` has filled the `attributes` its termination reads (just after the initial tasks are queued), and `true` from then on, and also once `run()` has finished, even after a failure. Until then its `stoppingConditionIsNotMet()` answers `true` on REST threads without consulting the termination, which jMetal's criteria cannot evaluate on missing attributes. An override of `isReady()` must be thread-safe, cheap and safe to call on a half-built object: REST threads call it before the subclass constructors have run. An override of `initProgress()` should call `super.initProgress()`; one that does not still makes the master ready at the algorithm thread's first check of the stopping condition. `attributes` is a `ConcurrentHashMap`, because REST threads read it while the algorithm thread writes it, so it rejects `null` values.
 
@@ -1630,7 +1653,7 @@ The REST server starts in the algorithm's constructor, and every endpoint answer
 - `POST /api/v1/config` answers `503` (`501` until the program registers a handler);
 - `POST /api/v1/stop` is taken: the run then ends as soon as it starts, and the workers get `410`.
 
-`shutdown()` (section 5) ends the master: a run still going is stopped as by `POST /api/v1/stop`, `.master-endpoint` is deleted (if this master wrote it and no other master has replaced it), the server closes at once, cutting off the requests being served, so the workers get connection errors from then on and stop (section 4), and `status.json` gets a last snapshot with `"finished": true`. The master logs `Master endpoint <file> deleted`, `REST server closed`, and `Stop requested` only when the run was still going.
+`shutdown()` (section 5) ends the master: a run still going is stopped as by `POST /api/v1/stop`, `.master-endpoint` is deleted (if this master wrote it and no other master has replaced it), the server closes at once, cutting off the requests being served, so the workers get connection errors from then on and stop (section 4), and `status.json` gets a last snapshot with `"finished": true`. The master logs `Master endpoint <file> deleted`, `REST server closed`, and `Stop requested` only when the run was still going. From then on another master can be built in the same JVM, and takes its place (section 5, *One master at a time*).
 
 ### `status.json` file
 
@@ -1765,3 +1788,29 @@ What behaves differently from jdisrest 1.2.1.
 - `AlgorithmReconfiguration` has a constructor for a problem of any encoding, which reads every change for the layout of the initial configuration and checks that layout against the problem once. The constructor for a `DoubleProblem` creates no solution, as in 1.2, but now rejects an initial configuration that is not that of a real-coded problem that is not composite, and a problem without variables, for which 1.2 failed at every change instead.
 - `ConfiguredMaster` runs a problem of any encoding: it takes any public, non-abstract jMetal `Problem` class with a public constructor without arguments, where 1.2.1 answered `Invalid arguments: <class> is not a org.uma.jmetal.problem.doubleproblem.DoubleProblem` for any class but a `DoubleProblem`, and reads the file for the layout of its solutions, creating one solution unless the problem is a `DoubleProblem`, so a real-coded run draws the random numbers it drew in 1.2. A problem whose solutions the files cannot configure gets `Unsupported problem: <reason>` and status 1, without the usage text or a stack trace. `--check` prints a second line for a problem whose variables are not real or whose solutions are composite, with the segments, the values that `k/n` counts in each and the keys of their operators (`Variables: integer (10 integer variables), real (10 real variables); operator keys integer.mutation, real.mutation`); the output for a real-coded problem is that of 1.2.1. New examples: `examples/integer.properties`, `examples/binary.properties` and `examples/composite.properties`.
 - `ConfiguredMaster.run` takes a `Supplier<? extends Problem<?>>` instead of a `Supplier<? extends DoubleProblem>`: every call of 1.2 compiles and links as it did. A new `ConfiguredMaster.createAlgorithm` overload builds the algorithm of a problem of any encoding, and both overloads check that the configuration was read for the layout of the problem's solutions, throwing `IllegalArgumentException` before building anything otherwise. The one for a `DoubleProblem` still creates no solution and accepts the configuration of a real-coded problem read for any number of variables, as in 1.2.1, but now rejects a problem without variables, for which it built the algorithm.
+
+---
+
+## 12. Changes in 1.3.1
+
+What behaves differently from jdisrest 1.3.0.
+
+**Workers** (sections 2.2, 4.1, 4.2 and 4.3)
+
+- A `GET /api/v1/tasks/next` that the master took but has not answered within the worker's 40 s no longer counts towards the 5 failed requests after which a worker gives the master up as lost. The master is busy, not gone, typically creating tasks for many workers that asked at once, so `RestWorker` and the Python worker log a warning and ask again at once, neither counting the request nor clearing the count; the heartbeats tell whether the master is alive. A connection that is refused or not made in time still counts. 1.3.0 counted those timeouts, so a master that took about four minutes to serve its workers lost them although it was alive. The MATLAB skeleton of section 4.3 now does the same.
+
+**Protocol and master** (sections 2.2, 7.2, 7.3 and 7.5)
+
+- The master numbers the task requests of each worker as they arrive. A request whose worker has sent a newer one, having given the older one up when its 40 s ran out, creates no task and leaves the long-poll with `204` as soon as the master notices, and a task it gets all the same goes back to the queue; the newer request is served as usual. 1.3.0 served such a request: the task went to nobody and stayed in flight until the worker's newer request took it back, and an older request served after the newer one took back the task the worker was evaluating, wasting that evaluation. Workers send nothing new.
+- New in `AbstractMaster`: `requested(workerId)`, `isGivenUp(workerId, request)` and `handOut(workerId, request, task)`, which the `claimNextTask` of both bundled masters use. `recordDispatch(workerId, task)` still hands a task out, as to the worker's newest request; a subclass with a `claimNextTask` of its own should number its requests and call `handOut` instead (section 7.3).
+- The task a worker never reported, which goes back to the queue when the worker asks for another, is dropped instead once the master needs no more results, as the tasks of silent workers already were.
+- Task identifiers start at a random value instead of 0: below 2^40 for a steady-state master, below 2^30 for a generational one. A late result of a task of an earlier run, posted by a worker that outlived its master to a new master on the same host and port, then names no task of the new run and gets `404`, instead of being recorded in another solution. Identifiers are opaque, unique within a run and below 2^53 (section 2.2). They are drawn outside `JMetalRandom`, so a seeded run draws the random numbers it drew before.
+
+**One master at a time** (section 5)
+
+- Creating a master while another master of the same JVM has not been shut down throws `IllegalStateException`, before a REST server is started. 1.3.0 logged a warning and went on, and its REST layer could keep serving the first master: a generational master created after a steady-state one sent its workers away with `410` and waited forever for its first generation.
+- Once the first master has been shut down, another one can be created in the same JVM: it takes the place of the first, with a warning, and `MasterFacade` forgets the earlier run (new `MasterFacade.reset()`), so the program calls `MasterFacade.init` again. `SteadyStateMaster.getInstance()` and `GenerationalMaster.getInstance()` return the master the REST layer serves if it is of their kind, and `null` otherwise.
+
+**SLURM** (section 6)
+
+- `master.sh` draws the master's port from 61000-64999, above Linux's ephemeral range (32768-60999), where an outgoing connection of the node could hold the port and keep the master from starting; 1.3.0 drew it from 50000-59999.

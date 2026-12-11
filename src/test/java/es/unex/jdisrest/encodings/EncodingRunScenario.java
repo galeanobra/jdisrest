@@ -65,8 +65,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@code PATH}. Without one the run goes on with the Java workers alone, and the tests that need
  * Python, of its worker and of {@code watch_front.py}, are skipped, saying why.
  *
- * <p>Like {@code EndOfRunScenario}, a subclass starts a master, which registers itself in static
- * singletons that nothing resets, so each needs a JVM of its own: its name ends in {@code IT},
+ * <p>Like {@code EndOfRunScenario}, a subclass starts a master, which registers itself in the
+ * static REST layer of its JVM, one master at a time, so each needs a JVM of its own: its name
+ * ends in {@code IT},
  * Failsafe runs it in a new JVM ({@code mvn verify}), and it runs only when the system property
  * {@code jdisrest.it} is {@code true}. The discovery file, the traces and the result go to a
  * temporary folder.

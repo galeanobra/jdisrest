@@ -84,6 +84,19 @@ class GenerationalMasterTest {
         return wait;
     }
 
+    // ── Task identifiers ──────────────────────────────────────────────────────
+
+    @Test
+    void taskIdentifiersFollowEachOtherFromARandomStartBelowTwoToThe30() {
+        TestMaster master = new TestMaster();
+        int first = master.createTaskIdentifier();
+
+        assertEquals(first + 1, master.createTaskIdentifier(), "unique and increasing within the run");
+        assertTrue(first >= 0 && first < 1 << 30, "with room for more than a billion tasks: " + first);
+        assertNotEquals(first, new TestMaster().createTaskIdentifier(),
+            "another run starts elsewhere, so a late result of this one names no task of it (fails once in 2^30)");
+    }
+
     // ── Submission ────────────────────────────────────────────────────────────
 
     @Test

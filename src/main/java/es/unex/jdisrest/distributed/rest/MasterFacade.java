@@ -1,5 +1,6 @@
 package es.unex.jdisrest.distributed.rest;
 
+import es.unex.jdisrest.distributed.AbstractMaster;
 import es.unex.jdisrest.distributed.SteadyStateMaster;
 import es.unex.jdisrest.distributed.GenerationalMaster;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
@@ -30,16 +31,17 @@ import es.unex.jdisrest.util.Timings;
  * context startup, which happens inside the master's own constructor, <em>before</em> the
  * master has finished constructing itself. A static singleton pattern avoids a
  * circular dependency: the algorithm registers itself (via its constructor) and the Spring
- * beans query {@link #ss()} / {@link #g()} on every request, always obtaining
+ * beans query {@link #master()} on every request, always obtaining
  * the latest reference without needing constructor injection.
  *
  * <h2>Unified API</h2>
  * Controllers and the {@link WatchdogScheduler} never import {@link SteadyStateMaster}
  * or {@link GenerationalMaster} directly; they only call methods on this facade. The facade
- * delegates to whichever master is currently active, checking {@link SteadyStateMaster}
- * first and falling back to {@link GenerationalMaster}. Exactly one of the two must be
- * non-null during normal operation; both being null is valid only in the brief
- * window between Spring startup and the end of the master's constructor. A master that
+ * delegates to the master the REST layer serves, a {@link SteadyStateMaster} or a
+ * {@link GenerationalMaster}. There is one during normal operation; there is none only in the
+ * brief window between Spring startup and the end of the master's constructor. Each call reads
+ * it once and keeps it for the whole call, since a master can take the place of one that has
+ * been shut down (the facade then forgets the earlier run, see {@link #reset()}). A master that
  * exists but is not ready yet ({@link #isReady()}) is not finished and hands out no task,
  * so the endpoints answer normally from the moment the server starts.
  *
@@ -122,10 +124,12 @@ public class MasterFacade {
      * Initializes experiment metadata and optionally starts the periodic
      * {@code status.json} writer.
      *
-     * <p>Must be called by the program that runs the algorithm exactly once, after
+     * <p>Must be called by the program that runs the algorithm exactly once per master, after
      * constructing the master and immediately before starting the algorithm (i.e. before
      * {@code algorithm.run()} or equivalent). Calling this method sets the experiment clock to
-     * {@link Instant#now()}.
+     * {@link Instant#now()}. A master that takes the place of one that has been shut down
+     * starts from a facade that has forgotten the earlier run ({@link #reset()}), so it is
+     * initialized again.
      *
      * <p>The writer writes {@code status.json} to the {@code jdisrest.dataPath} folder (the
      * working directory by default), creating the folder if needed, once right away and then
@@ -174,6 +178,25 @@ public class MasterFacade {
         if (writer != null) {
             writer.stop();
         }
+    }
+
+    /**
+     * Forgets the run of a master that has been shut down, for the master that takes its place
+     * in this JVM: the counters, the evaluation budget, the start time, the {@code status.json}
+     * writer (which that master's shutdown stopped) and the configuration handler, so that the
+     * program calls {@link #init} and {@link #setConfigurationHandler} again for the new run.
+     * Called by {@code AbstractMaster} as the new master's constructor starts, before its REST
+     * server does. Programs have no reason to call it: during a run it would make the status
+     * report start again and disable {@code /api/v1/config}.
+     */
+    public static void reset() {
+        totalEvaluations.set(0);
+        totalTasksDispatched.set(0);
+        maxEvaluations.set(-1);
+        startTime.set(null);
+        configurationHandler = null;
+        statusFileWriter = null;
+        initialized.set(false);
     }
 
     /**
@@ -300,21 +323,27 @@ public class MasterFacade {
     // ── Active master instance resolution ────────────────────────────────────
 
     /**
-     * Returns the active {@link SteadyStateMaster} instance, or {@code null} if a
-     * steady-state master is not in use for this run.
+     * Returns the master the REST layer serves: the {@link SteadyStateMaster} or the
+     * {@link GenerationalMaster} (at most one of {@code getInstance()} is set), or {@code null}
+     * if none is registered. Callers read it once and keep it for the whole call, since a master
+     * can take the place of one that has been shut down, and a call must not mix the two.
      */
     @SuppressWarnings("unchecked")
-    private static SteadyStateMaster<ParallelTask<Solution<?>>, ?> ss() {
-        return (SteadyStateMaster<ParallelTask<Solution<?>>, ?>) SteadyStateMaster.getInstance();
+    private static AbstractMaster<ParallelTask<Solution<?>>, ?> master() {
+        AbstractMaster<?, ?> master = SteadyStateMaster.getInstance();
+        if (master == null) master = GenerationalMaster.getInstance();
+        return (AbstractMaster<ParallelTask<Solution<?>>, ?>) master;
     }
 
     /**
-     * Returns the active {@link GenerationalMaster} instance, or {@code null} if a
-     * generational master is not in use for this run.
+     * Returns {@link #master()}.
+     *
+     * @throws IllegalStateException if no master is registered
      */
-    @SuppressWarnings("unchecked")
-    private static GenerationalMaster<ParallelTask<Solution<?>>, ?> g() {
-        return (GenerationalMaster<ParallelTask<Solution<?>>, ?>) GenerationalMaster.getInstance();
+    private static AbstractMaster<ParallelTask<Solution<?>>, ?> requireMaster() {
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        if (master == null) throw new IllegalStateException("No master instance available");
+        return master;
     }
 
     // ── Unified public API ────────────────────────────────────────────────────
@@ -338,10 +367,11 @@ public class MasterFacade {
      */
     public static ParallelTask<Solution<?>> claimNextTask(String workerId, int timeoutSeconds)
             throws InterruptedException {
-        ParallelTask<Solution<?>> task = null;
-        if (ss() != null) task = ss().claimNextTask(workerId, timeoutSeconds);
-        else if (g() != null) task = g().claimNextTask(workerId, timeoutSeconds);
-        else throw new IllegalStateException("No master instance available");
+        ParallelTask<Solution<?>> task = switch (requireMaster()) {
+            case SteadyStateMaster<ParallelTask<Solution<?>>, ?> ss -> ss.claimNextTask(workerId, timeoutSeconds);
+            case GenerationalMaster<ParallelTask<Solution<?>>, ?> g -> g.claimNextTask(workerId, timeoutSeconds);
+            default -> throw new IllegalStateException("No master instance available");
+        };
         if (task != null) totalTasksDispatched.incrementAndGet();
         return task;
     }
@@ -395,10 +425,7 @@ public class MasterFacade {
      */
     public static boolean submitResult(long taskId, String workerId,
                                        Consumer<? super ParallelTask<Solution<?>>> recorder) {
-        boolean accepted;
-        if (ss() != null) accepted = ss().submitResult(taskId, workerId, recorder);
-        else if (g() != null) accepted = g().submitResult(taskId, workerId, recorder);
-        else throw new IllegalStateException("No master instance available");
+        boolean accepted = requireMaster().submitResult(taskId, workerId, recorder);
         if (accepted) totalEvaluations.incrementAndGet();
         return accepted;
     }
@@ -421,9 +448,7 @@ public class MasterFacade {
      */
     @SuppressWarnings("unchecked")
     public static ConcurrentHashMap<Long, ParallelTask<Solution<?>>> inFlightTasks() {
-        if (ss() != null) return (ConcurrentHashMap<Long, ParallelTask<Solution<?>>>) (Object) ss().inFlightTasks;
-        if (g() != null) return (ConcurrentHashMap<Long, ParallelTask<Solution<?>>>) (Object) g().inFlightTasks;
-        throw new IllegalStateException("No master instance available");
+        return (ConcurrentHashMap<Long, ParallelTask<Solution<?>>>) (Object) requireMaster().inFlightTasks;
     }
 
     /**
@@ -438,15 +463,7 @@ public class MasterFacade {
      * @throws IllegalStateException if neither master instance is available
      */
     public static void registerHeartbeat(String workerId, String address) {
-        if (ss() != null) {
-            ss().registerHeartbeat(workerId, address);
-            return;
-        }
-        if (g() != null) {
-            g().registerHeartbeat(workerId, address);
-            return;
-        }
-        throw new IllegalStateException("No master instance available");
+        requireMaster().registerHeartbeat(workerId, address);
     }
 
     /**
@@ -457,9 +474,8 @@ public class MasterFacade {
      * @return count of workers considered alive; {@code 0} if no master is set
      */
     public static int aliveWorkerCount(long timeoutSeconds) {
-        if (ss() != null) return ss().aliveWorkerCount(timeoutSeconds);
-        if (g() != null) return g().aliveWorkerCount(timeoutSeconds);
-        return 0;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.aliveWorkerCount(timeoutSeconds) : 0;
     }
 
     /**
@@ -473,9 +489,8 @@ public class MasterFacade {
      *         master is set
      */
     public static Map<String, ?> getWorkerRegistry() {
-        if (ss() != null) return ss().getWorkerRegistry();
-        if (g() != null) return g().getWorkerRegistry();
-        return Map.of();
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.getWorkerRegistry() : Map.of();
     }
 
     /**
@@ -489,9 +504,8 @@ public class MasterFacade {
      *         master is set
      */
     public static BlockingQueue<?> getPendingTaskQueue() {
-        if (ss() != null) return ss().getPendingTaskQueue();
-        if (g() != null) return g().getPendingTaskQueue();
-        return null;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.getPendingTaskQueue() : null;
     }
 
     /**
@@ -506,9 +520,8 @@ public class MasterFacade {
      *         master is set
      */
     public static BlockingQueue<?> getCompletedTaskQueue() {
-        if (ss() != null) return ss().getCompletedTaskQueue();
-        if (g() != null) return g().getCompletedTaskQueue();
-        return null;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.getCompletedTaskQueue() : null;
     }
 
     /**
@@ -525,8 +538,8 @@ public class MasterFacade {
      *         master is set
      */
     public static int inFlightCount() {
-        if (ss() == null && g() == null) return 0;
-        return inFlightTasks().size();
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.inFlightTasks.size() : 0;
     }
 
     /**
@@ -536,9 +549,8 @@ public class MasterFacade {
      * @return discarded tasks; {@code 0} if no master is set
      */
     public static long discardedTaskCount() {
-        if (ss() != null) return ss().getDiscardedTaskCount();
-        if (g() != null) return g().getDiscardedTaskCount();
-        return 0L;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null ? master.getDiscardedTaskCount() : 0L;
     }
 
     /**
@@ -558,9 +570,7 @@ public class MasterFacade {
      * @throws IllegalStateException if neither master instance is available
      */
     public static void failInFlightTask(long taskId) {
-        if (ss() != null) { ss().failInFlightTask(taskId); return; }
-        if (g() != null)  {  g().failInFlightTask(taskId); return; }
-        throw new IllegalStateException("No master instance available");
+        requireMaster().failInFlightTask(taskId);
     }
 
     /**
@@ -580,9 +590,7 @@ public class MasterFacade {
      * @throws IllegalStateException if neither master instance is available
      */
     public static boolean failInFlightTask(long taskId, String workerId) {
-        if (ss() != null) return ss().failInFlightTask(taskId, workerId);
-        if (g() != null)  return  g().failInFlightTask(taskId, workerId);
-        throw new IllegalStateException("No master instance available");
+        return requireMaster().failInFlightTask(taskId, workerId);
     }
 
     /**
@@ -615,15 +623,7 @@ public class MasterFacade {
      *                       is considered dead
      */
     public static void requeueOrphanTasks(long timeoutSeconds) {
-        if (ss() != null) {
-            ss().requeueOrphanTasks(timeoutSeconds);
-            return;
-        }
-        if (g() != null) {
-            g().requeueOrphanTasks(timeoutSeconds);
-            return;
-        }
-        throw new IllegalStateException("No master instance available");
+        requireMaster().requeueOrphanTasks(timeoutSeconds);
     }
 
     /**
@@ -638,9 +638,8 @@ public class MasterFacade {
      *         master instance is set
      */
     public static boolean isFinished() {
-        if (ss() != null) return ss().isFinished();
-        if (g() != null) return g().isFinished();
-        return false;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null && master.isFinished();
     }
 
     /**
@@ -655,9 +654,8 @@ public class MasterFacade {
      *         still use one, or if no master instance is set
      */
     static boolean needsNoMoreResults() {
-        if (ss() != null) return ss().needsNoMoreResults();
-        if (g() != null) return g().needsNoMoreResults();
-        return false;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null && master.needsNoMoreResults();
     }
 
     /**
@@ -668,9 +666,8 @@ public class MasterFacade {
      * @return {@code true} if a master is registered and ready; {@code false} otherwise
      */
     public static boolean isReady() {
-        if (ss() != null) return ss().isReady();
-        if (g() != null) return g().isReady();
-        return false;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        return master != null && master.isReady();
     }
 
     /**
@@ -679,7 +676,7 @@ public class MasterFacade {
      * @return {@code true} once a master has finished constructing itself
      */
     static boolean hasMaster() {
-        return ss() != null || g() != null;
+        return master() != null;
     }
 
     /**
@@ -691,11 +688,10 @@ public class MasterFacade {
      * @return {@code true} if a master is running; {@code false} if no master instance is set
      */
     public static boolean requestStop() {
-        boolean active = true;
-        if (ss() != null) ss().requestStop();
-        else if (g() != null) g().requestStop();
-        else active = false;
-        return active;
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = master();
+        if (master == null) return false;
+        master.requestStop();
+        return true;
     }
 
     /**

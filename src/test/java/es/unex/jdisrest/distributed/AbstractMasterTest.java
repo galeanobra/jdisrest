@@ -19,8 +19,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -364,6 +367,143 @@ class AbstractMasterTest {
         assertTrue(master.getPendingTaskQueue().isEmpty(), "the reported task is not taken for a lost one");
         assertTrue(master.inFlightTasks.containsKey(1L));
         assertEquals(1L, master.pointerOf("w1"));
+    }
+
+    @Test
+    void lostTaskIsDroppedInsteadOfRequeuedOnceTheRunHasEnded() {
+        TestMaster master = new TestMaster();
+        master.recordDispatch("w1", task(1));
+        master.ended = true;  // the claim that hands task 2 out checked just before the end
+
+        String log = stderrOf(() -> master.recordDispatch("w1", task(2)));
+
+        assertFalse(master.inFlightTasks.containsKey(1L));
+        assertTrue(master.getPendingTaskQueue().isEmpty(), "nobody would hand it out again");
+        assertTrue(log.contains("[task-1] Dropped"), log);
+    }
+
+    // ── Numbered requests ─────────────────────────────────────────────────────
+
+    @Test
+    void onlyTheLatestRequestOfEachWorkerIsAwaited() {
+        TestMaster master = new TestMaster();
+        long first = master.requested("w1");
+        long other = master.requested("w2");
+        long second = master.requested("w1");
+
+        assertTrue(first < other && other < second, "numbered in the order they arrive");
+        assertTrue(master.isGivenUp("w1", first), "w1 has asked again since");
+        assertFalse(master.isGivenUp("w1", second));
+        assertFalse(master.isGivenUp("w2", other), "the requests of other workers do not count");
+        assertFalse(master.isGivenUp("w3", first), "nor does a worker that never asked");
+    }
+
+    @Test
+    void requestTheWorkerHasGivenUpGetsNothingAndItsTaskGoesBackToTheQueue() {
+        TestMaster master = new TestMaster();
+        master.setMaxTaskFailures(1);  // a counted failure would discard the task at once
+        long first = master.requested("w1");
+        long second = master.requested("w1");  // the first one timed out on the worker's side
+        ParallelTask<IntegerSolution> task = task(1);
+
+        String log = stderrOf(() -> assertFalse(master.handOut("w1", first, task)));
+
+        assertTrue(master.inFlightTasks.isEmpty(), "nobody would ever report it");
+        assertEquals(List.of(task), new ArrayList<>(master.getPendingTaskQueue()), "it waits for another request");
+        assertEquals(0, master.getDiscardedTaskCount(), "not a failed evaluation");
+        assertNull(master.getWorkerRegistry().get("w1"), "the worker holds nothing");
+        assertTrue(log.contains("[task-1] Requeued — worker w1 gave up the request it was for"), log);
+
+        assertTrue(master.handOut("w1", second, master.getPendingTaskQueue().poll()), "the newer request is served");
+        assertEquals(1L, master.pointerOf("w1"));
+    }
+
+    @Test
+    void olderRequestServedLateDoesNotTakeBackTheTaskOfTheNewerOne() {
+        TestMaster master = new TestMaster();
+        long first = master.requested("w1");
+        long second = master.requested("w1");
+        assertTrue(master.handOut("w1", second, task(2)));
+
+        String log = stderrOf(() -> assertFalse(master.handOut("w1", first, task(1))));
+
+        assertEquals(List.of(2L), new ArrayList<>(master.inFlightTasks.keySet()), "the worker is evaluating task 2");
+        assertEquals(2L, master.pointerOf("w1"));
+        assertEquals(List.of(1L), master.getPendingTaskQueue().stream().map(ParallelTask::getIdentifier).toList());
+        assertFalse(log.contains("[task-2]"), "task 2 stays where it is: " + log);
+    }
+
+    @Test
+    void taskOfARequestGivenUpIsDroppedOnceTheRunHasEnded() {
+        TestMaster master = new TestMaster();
+        long first = master.requested("w1");
+        master.requested("w1");
+        master.ended = true;
+
+        String log = stderrOf(() -> assertFalse(master.handOut("w1", first, task(1))));
+
+        assertTrue(master.inFlightTasks.isEmpty());
+        assertTrue(master.getPendingTaskQueue().isEmpty(), "nobody would hand it out again");
+        assertTrue(log.contains("[task-1] Dropped"), log);
+    }
+
+    @Test
+    void watchdogForgetsTheRequestsOfTheWorkersItRemoves() {
+        TestMaster master = new TestMaster();
+        long first = master.requested("dead");
+        master.requested("dead");
+        master.recordDispatch("dead", task(1));
+        master.workerRegistry.get("dead").lastSeen = Instant.now().minusSeconds(3600);
+
+        stderrOf(() -> master.requeueOrphanTasks(45));
+
+        assertFalse(master.isGivenUp("dead", first), "its numbers are gone with the worker");
+    }
+
+    @Test
+    void requestsAnsweredLateInAnyOrderServeEachWorkerOnceAndStrandNoTask() {
+        // Many workers give their requests up and ask again while the master is busy, and the
+        // master answers the requests in an order of its own: each request gets a new task or
+        // one that went back to the queue.
+        TestMaster master = new TestMaster();
+        Random random = new Random(20261211L);
+        Map<String, Long> latest = new HashMap<>();
+        List<Map.Entry<String, Long>> requests = new ArrayList<>();
+        for (int w = 0; w < 1000; w++) {
+            String worker = "worker-" + w;
+            for (int k = 0, asks = 1 + random.nextInt(4); k < asks; k++) {
+                long request = master.requested(worker);
+                requests.add(Map.entry(worker, request));
+                latest.put(worker, request);
+            }
+        }
+        Collections.shuffle(requests, random);
+        long[] created = {0};
+        Map<String, Long> served = new HashMap<>();
+
+        String log = stderrOf(() -> {
+            for (Map.Entry<String, Long> request : requests) {
+                ParallelTask<IntegerSolution> next = master.getPendingTaskQueue().isEmpty() || random.nextBoolean()
+                        ? task(created[0]++) : master.getPendingTaskQueue().poll();
+                if (master.handOut(request.getKey(), request.getValue(), next)) {
+                    assertNull(served.put(request.getKey(), request.getValue()), "a worker served twice");
+                }
+            }
+        });
+
+        assertEquals(latest, served, "each worker gets a task for its latest request, and for no other");
+        assertFalse(log.contains("without reporting this one"), "no worker loses the task it is evaluating");
+        Set<Long> held = new HashSet<>();
+        for (String worker : latest.keySet()) {
+            long pointer = master.pointerOf(worker);
+            assertTrue(pointer >= 0 && held.add(pointer), "task " + pointer + " of " + worker);
+        }
+        Set<Long> queued = new HashSet<>();
+        master.getPendingTaskQueue().forEach(task -> queued.add(task.getIdentifier()));
+        assertEquals(held, master.inFlightTasks.keySet(), "every task in flight is held by the worker that waits for it");
+        assertTrue(Collections.disjoint(held, queued));
+        assertEquals(created[0], held.size() + queued.size(), "no task is lost");
+        assertEquals(0, master.getDiscardedTaskCount());
     }
 
     // ── Results ───────────────────────────────────────────────────────────────
