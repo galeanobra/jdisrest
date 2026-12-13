@@ -457,12 +457,12 @@ final class AlgorithmConfigParser {
             throw invalid("algorithm is required (nsgaii, paes, moead or smsemoa)");
         }
         String name = algorithm.toLowerCase(Locale.ROOT);
+        if ((name.equals("paes") || name.equals("moead")) && properties.getProperty("lineage") != null) {
+            throw invalid("lineage is only for nsgaii and smsemoa, whose offspring come from the crossover and the "
+                    + "mutation of their population; " + name + " creates its own solutions");
+        }
         AlgorithmConfig config = switch (name) {
-            case "nsgaii" -> new NSGAIIConfig(
-                    maxEvaluations(),
-                    positiveInteger("populationSize", DEFAULT_SIZE),
-                    variation(true),
-                    tracesFolder());
+            case "nsgaii" -> nsgaii();
             case "paes" -> new PAESConfig(
                     maxEvaluations(),
                     positiveInteger("archiveSize", DEFAULT_SIZE),
@@ -476,6 +476,14 @@ final class AlgorithmConfigParser {
         };
         rejectUnknownKeys(name);
         return config;
+    }
+
+    private NSGAIIConfig nsgaii() {
+        int maxEvaluations = maxEvaluations();
+        int populationSize = positiveInteger("populationSize", DEFAULT_SIZE);
+        Variation variation = variation(true);
+        String tracesFolder = tracesFolder();
+        return new NSGAIIConfig(maxEvaluations, populationSize, variation, tracesFolder, lineage(tracesFolder));
     }
 
     private MOEADConfig moead() {
@@ -503,8 +511,10 @@ final class AlgorithmConfigParser {
         if (reason != null) {
             throw invalid("idealPoint and referencePoint: " + reason);
         }
-        return new SMSEMOAConfig(maxEvaluations, populationSize, idealPoint, referencePoint, variation(true),
-                tracesFolder());
+        Variation variation = variation(true);
+        String tracesFolder = tracesFolder();
+        return new SMSEMOAConfig(maxEvaluations, populationSize, idealPoint, referencePoint, variation, tracesFolder,
+                lineage(tracesFolder));
     }
 
     /** A required point of SMS-EMOA: plain decimal numbers separated by commas, one per objective. */
@@ -587,6 +597,19 @@ final class AlgorithmConfigParser {
             throw invalid("tracesFolder is not a valid path: " + e.getMessage());
         }
         return folder;
+    }
+
+    /**
+     * Whether the run keeps a lineage log, which is written in the traces folder.
+     *
+     * @param tracesFolder the traces folder, or {@code null} for none
+     */
+    private boolean lineage(String tracesFolder) {
+        boolean lineage = bool("lineage", false);
+        if (lineage && tracesFolder == null) {
+            throw invalid("lineage = true needs a tracesFolder, where the lineage log is written");
+        }
+        return lineage;
     }
 
     private PAES.ResultSource resultSource() {

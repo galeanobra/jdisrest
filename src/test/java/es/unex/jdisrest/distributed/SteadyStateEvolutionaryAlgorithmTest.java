@@ -2,6 +2,9 @@ package es.unex.jdisrest.distributed;
 
 import org.junit.jupiter.api.Test;
 import org.uma.jmetal.component.catalogue.common.termination.impl.TerminationByEvaluations;
+import org.uma.jmetal.operator.crossover.CrossoverOperator;
+import org.uma.jmetal.operator.mutation.MutationOperator;
+import org.uma.jmetal.operator.selection.SelectionOperator;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.solution.Solution;
 import org.uma.jmetal.solution.binarysolution.BinarySolution;
@@ -10,6 +13,8 @@ import org.uma.jmetal.solution.integersolution.IntegerSolution;
 import org.uma.jmetal.util.binarySet.BinarySet;
 import org.uma.jmetal.util.comparator.dominanceComparator.impl.DominanceWithConstraintsComparator;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,14 +26,16 @@ import java.util.function.Supplier;
 
 import static es.unex.jdisrest.distributed.AbstractMasterTest.intSolution;
 import static es.unex.jdisrest.distributed.AbstractMasterTest.stderrOf;
+import static es.unex.jdisrest.distributed.ResultLogTest.lines;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * The parts of {@link SteadyStateEvolutionaryAlgorithm} that need no REST server: how the two
  * offspring of a task are taken from whatever the crossover returns ({@code child} and
- * {@code secondChild}), the duplicate filter on binary variables, and what the master takes from
- * the workers once the algorithm has ended its run, tested on an algorithm built without its
- * server (constructing a real one starts Spring). The rest of the class is exercised end to end.
+ * {@code secondChild}), the duplicate filter on binary variables, the rows of the lineage log, and
+ * what the master takes from the workers once the algorithm has ended its run, tested on an
+ * algorithm built without its server (constructing a real one starts Spring). The rest of the
+ * class is exercised end to end.
  */
 class SteadyStateEvolutionaryAlgorithmTest {
 
@@ -159,6 +166,156 @@ class SteadyStateEvolutionaryAlgorithmTest {
         assertThrows(IllegalStateException.class,
                 () -> SteadyStateEvolutionaryAlgorithm.secondChild(List.of("only"), List::<String>of),
                 "a second mating that yields no child fails as the first would");
+    }
+
+    // ── Lineage ───────────────────────────────────────────────────────────────
+
+    /** Selects the members of the population two by two, in order, as the parents of a mating. */
+    static final class InTurn implements SelectionOperator<List<IntegerSolution>, List<IntegerSolution>> {
+        private int next;
+
+        @Override
+        public List<IntegerSolution> execute(List<IntegerSolution> population) {
+            List<IntegerSolution> parents = List.of(population.get(next % population.size()),
+                    population.get((next + 1) % population.size()));
+            next += 2;
+            return parents;
+        }
+    }
+
+    /** Swaps the second variable of the two parents: a child of each, or of the first only. */
+    static CrossoverOperator<IntegerSolution> swapSecond(int children) {
+        return new CrossoverOperator<>() {
+            @Override
+            public List<IntegerSolution> execute(List<IntegerSolution> parents) {
+                IntegerSolution first = (IntegerSolution) parents.get(0).copy();
+                IntegerSolution second = (IntegerSolution) parents.get(1).copy();
+                first.variables().set(1, parents.get(1).variables().get(1));
+                second.variables().set(1, parents.get(0).variables().get(1));
+                return children == 1 ? List.of(first) : List.of(first, second);
+            }
+
+            @Override public double crossoverProbability() { return 1; }
+            @Override public int numberOfRequiredParents() { return 2; }
+            @Override public int numberOfGeneratedChildren() { return children; }
+        };
+    }
+
+    /** Adds 100 to the first variable. */
+    static final MutationOperator<IntegerSolution> ADD_100 = new MutationOperator<>() {
+        @Override
+        public IntegerSolution execute(IntegerSolution solution) {
+            solution.variables().set(0, solution.variables().get(0) + 100);
+            return solution;
+        }
+
+        @Override public double mutationProbability() { return 1; }
+    };
+
+    /**
+     * An algorithm without REST server that writes to {@code lineage}, whose population holds four
+     * members known to the log as tasks 1 to 4, {@code (i, 10 i)} with objective {@code 5 - i}.
+     */
+    static SteadyStateEvolutionaryAlgorithm<IntegerSolution> bred(CrossoverOperator<IntegerSolution> crossover,
+                                                                  Lineage lineage) {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = new SteadyStateEvolutionaryAlgorithm<>(
+            new RestWorkerTest.TestProblem<>(() -> intSolution(0, 0), s -> { }), 4, crossover, ADD_100, new InTurn(),
+            new DominanceWithConstraintsComparator<>(), new TerminationByEvaluations(100));
+        synchronized (algorithm.population) {
+            for (int i = 1; i <= 4; i++) {
+                IntegerSolution member = intSolution(i, 10 * i);
+                member.objectives()[0] = 5 - i;
+                member.attributes().put(Lineage.IDENTIFIER, (long) i);
+                algorithm.population.add(member);
+            }
+            algorithm.rebuildPopulationSignatures();
+        }
+        algorithm.setLineage(lineage);
+        return algorithm;
+    }
+
+    /** The task of the solution whose first variable is {@code first}. */
+    static long taskOf(List<ParallelTask<IntegerSolution>> tasks, int first) {
+        return tasks.stream().filter(task -> task.getContents().variables().getFirst() == first).findFirst()
+            .orElseThrow().getIdentifier();
+    }
+
+    @Test
+    void theInitialSolutionsAndTheRandomOnesAreNotedWithoutParents() throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        List<ParallelTask<IntegerSolution>> initial;
+        ParallelTask<IntegerSolution> random;
+        try (Lineage lineage = new Lineage(output, "test")) {
+            SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = algorithm(10);
+            algorithm.setLineage(lineage);
+            initial = algorithm.createInitialTasks();
+            random = algorithm.createNewTask();  // with an empty population, a random solution
+        }
+
+        List<String> expected = new ArrayList<>(List.of(Lineage.HEADER));
+        initial.forEach(task -> expected.add("c," + task.getIdentifier() + ",0,initial,,,,,,,1 2"));
+        expected.add("c," + random.getIdentifier() + ",0,random,,,,,,,1 2");
+        assertAll(
+            () -> assertEquals(4, initial.size()),
+            () -> assertEquals(expected, lines(output.toByteArray())),
+            () -> assertEquals(initial.getFirst().getIdentifier(), Lineage.identifier(initial.getFirst().getContents()),
+                "each solution keeps its task"));
+    }
+
+    @Test
+    void bothOffspringAreNotedWithTheirParentsAndWhatTheVariationDidToThem() throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        List<ParallelTask<IntegerSolution>> tasks = new ArrayList<>();
+        try (Lineage lineage = new Lineage(output, "test")) {
+            SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = bred(swapSecond(2), lineage);
+            tasks.add(algorithm.createNewTask());
+            tasks.add(algorithm.pendingTaskQueue.poll());
+        }
+
+        // The children of (1, 10) and (2, 20) swap their second variable; the mutation adds 100
+        // to the first.
+        assertEquals(List.of(Lineage.HEADER,
+                "c," + taskOf(tasks, 101) + ",0,offspring,1,2,12,0,,,101 20",
+                "c," + taskOf(tasks, 102) + ",0,offspring,1,2,21,0,,,102 10"),
+            lines(output.toByteArray()));
+    }
+
+    @Test
+    void theSecondOffspringOfASingleChildCrossoverIsNotedWithTheParentsOfItsOwnMating() throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        List<ParallelTask<IntegerSolution>> tasks = new ArrayList<>();
+        try (Lineage lineage = new Lineage(output, "test")) {
+            SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = bred(swapSecond(1), lineage);
+            tasks.add(algorithm.createNewTask());
+            tasks.add(algorithm.pendingTaskQueue.poll());
+        }
+
+        assertEquals(List.of(Lineage.HEADER,
+                "c," + taskOf(tasks, 101) + ",0,offspring,1,2,12,0,,,101 20",
+                "c," + taskOf(tasks, 103) + ",0,offspring,3,4,12,0,,,103 40"),
+            lines(output.toByteArray()), "the second mating selects members 3 and 4");
+    }
+
+    @Test
+    void eachResultIsNotedWithWhetherItEnteredThePopulationAndWhichMemberLeftIt() throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ParallelTask<IntegerSolution> better;
+        ParallelTask<IntegerSolution> worse;
+        try (Lineage lineage = new Lineage(output, "test")) {
+            SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = bred(swapSecond(2), lineage);
+            better = algorithm.createNewTask();
+            worse = algorithm.pendingTaskQueue.poll();
+            better.getContents().objectives()[0] = 0;
+            worse.getContents().objectives()[0] = 10;
+
+            algorithm.processResult(better);
+            algorithm.processResult(worse);
+        }
+
+        List<String> lines = lines(output.toByteArray());
+        assertEquals(List.of("r," + better.getIdentifier() + ",1,,,,,,1,1,0.0",
+                "r," + worse.getIdentifier() + ",2,,,,,,0,,10.0"), lines.subList(3, lines.size()),
+            "the better result takes the place of task 1, the worst member; the worse one does not enter");
     }
 
     // ── Task identifiers ──────────────────────────────────────────────────────

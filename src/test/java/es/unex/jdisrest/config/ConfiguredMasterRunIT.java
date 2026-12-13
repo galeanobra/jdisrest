@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import es.unex.jdisrest.config.TestProblems.FromFactory;
 import es.unex.jdisrest.distributed.AbstractMaster;
+import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.RestWorker;
 import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateMaster;
@@ -36,7 +37,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
@@ -59,9 +63,11 @@ import static org.junit.jupiter.api.Assertions.*;
  * of the launcher reads for the layout of the composite. The tests then check that the launcher
  * ended with status 0, that it created one solution of the problem for the layout and no other
  * besides those the run creates itself, that the run ended on the new budget, that
- * {@code VAR.csv} and {@code FUN.csv} hold the rows of composite traces, and that the log of
- * results in the traces folder has a row for every result the master accepted, with the worker,
- * the address of its heartbeats and the evaluation time it reported.
+ * {@code VAR.csv} and {@code FUN.csv} hold the rows of composite traces, that the log of results in
+ * the traces folder has a row for every result the master accepted, with the worker, the address
+ * of its heartbeats and the evaluation time it reported, and that the lineage log the file asks
+ * for ({@code lineage = true}) has a row for every solution created, with the parents of each
+ * offspring, and one for every result the algorithm processed.
  *
  * <p>Like the other {@code *IT} classes, it starts a master, which registers itself in the static
  * REST layer of its JVM. That layer serves one master at a time and keeps it registered after its
@@ -142,7 +148,8 @@ class ConfiguredMasterRunIT {
         Path file = dataPath.resolve("mixed.properties");
         Files.writeString(file, String.join("\n", "algorithm = nsgaii", "maxEvaluations = 20",
                 "populationSize = " + POPULATION_SIZE, "bits.mutation.probability = 1/n",
-                "tracesFolder = " + traces().toString().replace('\\', '/')) + "\n", StandardCharsets.UTF_8);
+                "tracesFolder = " + traces().toString().replace('\\', '/'), "lineage = true") + "\n",
+                StandardCharsets.UTF_8);
         int port = freePort();
         List<String> args = List.of(HOST, Integer.toString(port), file.toString());
         PrintStream err = new PrintStream(errors, true, StandardCharsets.UTF_8);
@@ -248,10 +255,7 @@ class ConfiguredMasterRunIT {
 
     @Test
     void theLogOfResultsHasARowForEveryResultTheMasterAccepted() throws IOException {
-        List<String> lines;
-        try (InputStream input = new GZIPInputStream(Files.newInputStream(traces().resolve(ResultLog.FILE)))) {
-            lines = new String(input.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
-        }
+        List<String> lines = gunzippedLines(traces().resolve(ResultLog.FILE));
         List<String> rows = lines.subList(1, lines.size());
         String address = AbstractMaster.WorkerEntry.UNKNOWN_ADDRESS.equals(WORKER_ADDRESS) ? "" : WORKER_ADDRESS;
         Pattern row = Pattern.compile("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z,\\d+,"
@@ -267,7 +271,59 @@ class ConfiguredMasterRunIT {
                         "the time in UTC, the task, the worker, its address and its evaluation time: " + line)));
     }
 
+    @Test
+    void theLineageLogHasEverySolutionWithItsParentsAndEveryResultTheAlgorithmProcessed() throws IOException {
+        List<String> lines = gunzippedLines(traces().resolve(Lineage.FILE));
+        List<String> problems = new ArrayList<>();
+        Set<String> created = new HashSet<>();
+        int initial = 0;
+        int offspring = 0;
+        int results = 0;
+        for (String line : lines.subList(1, lines.size())) {
+            String[] row = line.split(",", -1);
+            if (row.length != 11) {
+                problems.add("not 11 columns: " + line);
+            } else if (row[0].equals("c")) {
+                created.add(row[1]);
+                switch (row[3]) {
+                    case "initial" -> initial++;
+                    case "offspring" -> {
+                        offspring++;
+                        if (!created.contains(row[4]) || !created.contains(row[5])) {
+                            problems.add("parents created before their child: " + line);
+                        }
+                        if (row[6].length() != row[10].split(" ").length) {
+                            problems.add("a source per value of the flat vector: " + line);
+                        }
+                    }
+                    case "random" -> { }
+                    default -> problems.add("an unknown kind: " + line);
+                }
+            } else if (!row[0].equals("r") || !created.contains(row[1]) || !row[2].equals(Integer.toString(++results))
+                    || !Set.of("0", "1").contains(row[8])) {
+                problems.add("a result of a task created before, numbered in order: " + line);
+            }
+        }
+        int noted = results;
+        int bred = offspring;
+        int first = initial;
+
+        assertAll(
+                () -> assertEquals(Lineage.HEADER, lines.getFirst()),
+                () -> assertEquals(List.of(), problems),
+                () -> assertEquals(POPULATION_SIZE, first, "the initial population"),
+                () -> assertTrue(bred > 0, "the run bred offspring"),
+                () -> assertEquals(BUDGET, noted, "a row per result the algorithm processed"));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /** The lines of a gzipped text file. */
+    private static List<String> gunzippedLines(Path file) throws IOException {
+        try (InputStream input = new GZIPInputStream(Files.newInputStream(file))) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+        }
+    }
 
     /** The traces folder of the run. */
     private static Path traces() {

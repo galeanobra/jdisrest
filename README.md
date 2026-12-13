@@ -325,7 +325,10 @@ jdisrest/
   `ConfiguredMaster.run` from its own `main`. In the traces folder it also
   writes `results.csv.gz`, a row per result the master accepts with the
   worker, its address and the evaluation time
-  (`es.unex.jdisrest.distributed.ResultLog`).
+  (`es.unex.jdisrest.distributed.ResultLog`). With `lineage = true`, NSGA-II
+  and SMS-EMOA runs also write `lineage.csv.gz` there: the parents of every
+  solution, what the crossover and the mutation did to it, and whether it
+  entered the population (`es.unex.jdisrest.distributed.Lineage`).
 
 Every master also answers `POST /api/v1/stop`, which ends the run as if
 its stopping criterion had been met so that `run()` returns the current

@@ -28,6 +28,7 @@ import java.util.stream.Collectors;
  * maxEvaluations = 25000
  * populationSize = 100              # all but PAES, which uses archiveSize (default 100 for all)
  * tracesFolder = traces             # optional: no traces when missing
+ * lineage = false                   # NSGA-II and SMS-EMOA only: a lineage log (see Lineage)
  *
  * crossover = sbx                   # all but PAES; see CrossoverType
  * crossover.probability = 0.9
@@ -157,6 +158,17 @@ public sealed interface AlgorithmConfig {
      *         directory), or {@code null} when the run writes no traces
      */
     String tracesFolder();
+
+    /**
+     * Whether the run keeps a lineage log in its traces folder ({@code lineage = true}): only
+     * NSGA-II and SMS-EMOA can, whose offspring come from the crossover and the mutation of their
+     * population (see {@link es.unex.jdisrest.distributed.Lineage}).
+     *
+     * @return {@code true} if it does; {@code false} by default
+     */
+    default boolean lineage() {
+        return false;
+    }
 
     /**
      * The operators of each segment of the solutions: the crossover (none for PAES) and the
@@ -365,8 +377,8 @@ public sealed interface AlgorithmConfig {
      * The settings that {@code next} changes but that are fixed while a run goes on: the
      * algorithm, the population or archive size (which shape the population, the archive and the
      * trace cadence), the MOEA/D weight vectors and neighborhood size (which shape the
-     * subproblems and their neighborhoods) and the traces folder. Everything else can change, the
-     * SMS-EMOA ideal and reference points included.
+     * subproblems and their neighborhoods), the traces folder and whether the run keeps a lineage
+     * log. Everything else can change, the SMS-EMOA ideal and reference points included.
      * Two spellings of the same traces folder, such as {@code traces}, {@code ./traces} and
      * {@code traces/}, are the same folder.
      *
@@ -407,6 +419,9 @@ public sealed interface AlgorithmConfig {
             problems.add("tracesFolder cannot change during a run (" + Objects.requireNonNullElse(current.tracesFolder(),
                     "none") + " to " + Objects.requireNonNullElse(next.tracesFolder(), "none") + ")");
         }
+        if (current.lineage() != next.lineage()) {
+            problems.add("lineage cannot change during a run (" + current.lineage() + " to " + next.lineage() + ")");
+        }
         return problems;
     }
 
@@ -429,6 +444,10 @@ public sealed interface AlgorithmConfig {
         return folder == null ? ", no traces" : ", traces in " + folder;
     }
 
+    private static String lineage(boolean lineage) {
+        return lineage ? ", lineage log" : "";
+    }
+
     // ── Records ───────────────────────────────────────────────────────────────
 
     /**
@@ -438,9 +457,22 @@ public sealed interface AlgorithmConfig {
      * @param populationSize number of solutions of the population
      * @param variation      the crossover and the mutation of each segment
      * @param tracesFolder   folder for the trace files, or {@code null} for none
+     * @param lineage        whether the run keeps a lineage log in {@code tracesFolder}
      */
-    record NSGAIIConfig(int maxEvaluations, int populationSize, Variation variation, String tracesFolder)
-            implements AlgorithmConfig {
+    record NSGAIIConfig(int maxEvaluations, int populationSize, Variation variation, String tracesFolder,
+            boolean lineage) implements AlgorithmConfig {
+
+        /**
+         * The settings of a run without a lineage log, with the components of 1.3.
+         *
+         * @param maxEvaluations evaluations after which the run stops
+         * @param populationSize number of solutions of the population
+         * @param variation      the crossover and the mutation of each segment
+         * @param tracesFolder   folder for the trace files, or {@code null} for none
+         */
+        public NSGAIIConfig(int maxEvaluations, int populationSize, Variation variation, String tracesFolder) {
+            this(maxEvaluations, populationSize, variation, tracesFolder, false);
+        }
 
         /**
          * The settings of a real-coded problem that is not composite, with the components of 1.2.
@@ -485,7 +517,7 @@ public sealed interface AlgorithmConfig {
         @Override
         public String describe() {
             return "NSGA-II, " + maxEvaluations + " evaluations, population " + populationSize
-                    + ", " + variation.describe() + traces(tracesFolder);
+                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage);
         }
     }
 
@@ -658,9 +690,10 @@ public sealed interface AlgorithmConfig {
      *                       ideal point in every objective; copied
      * @param variation      the crossover and the mutation of each segment
      * @param tracesFolder   folder for the trace files, or {@code null} for none
+     * @param lineage        whether the run keeps a lineage log in {@code tracesFolder}
      */
     record SMSEMOAConfig(int maxEvaluations, int populationSize, List<Double> idealPoint, List<Double> referencePoint,
-            Variation variation, String tracesFolder) implements AlgorithmConfig {
+            Variation variation, String tracesFolder, boolean lineage) implements AlgorithmConfig {
 
         /** Copies the points into lists that cannot change. */
         public SMSEMOAConfig {
@@ -672,7 +705,7 @@ public sealed interface AlgorithmConfig {
         public String describe() {
             return "SMS-EMOA, " + maxEvaluations + " evaluations, population " + populationSize
                     + ", ideal point " + point(idealPoint) + ", reference point " + point(referencePoint)
-                    + ", " + variation.describe() + traces(tracesFolder);
+                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage);
         }
 
         /** A point with every digit of its values, as in {@code [0, 1.25]}. */

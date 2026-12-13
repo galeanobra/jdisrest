@@ -378,7 +378,7 @@ class AlgorithmConfigTest {
         List<Double> ideal = new ArrayList<>(List.of(0.0, 0.0));
         var config = new SMSEMOAConfig(100, 10, ideal, List.of(1.0, 1.0),
                 assertInstanceOf(SMSEMOAConfig.class, parse("algorithm=smsemoa", "maxEvaluations=100",
-                        "idealPoint=0,0", "referencePoint=1,1")).variation(), null);
+                        "idealPoint=0,0", "referencePoint=1,1")).variation(), null, false);
 
         ideal.set(0, -5.0);
 
@@ -402,8 +402,46 @@ class AlgorithmConfigTest {
 
         assertEquals("unknown keys for smsemoa with these operators: referencePiont. Valid keys: algorithm, "
                 + "maxEvaluations, populationSize, idealPoint, referencePoint, crossover, crossover.probability, "
-                + "crossover.distributionIndex, mutation, mutation.probability, mutation.distributionIndex, tracesFolder",
-                exception.getMessage(), "the unknown key, then every valid key in reading order");
+                + "crossover.distributionIndex, mutation, mutation.probability, mutation.distributionIndex, tracesFolder, "
+                + "lineage", exception.getMessage(), "the unknown key, then every valid key in reading order");
+    }
+
+    // ── Lineage ───────────────────────────────────────────────────────────────
+
+    @Test
+    void nsgaiiAndSmsemoaKeepALineageLogInTheirTracesFolder() {
+        var nsgaii = assertInstanceOf(NSGAIIConfig.class,
+                parse("algorithm=nsgaii", "maxEvaluations=100", "tracesFolder=traces", "lineage=true"));
+        var smsemoa = parse("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0", "referencePoint=1,1",
+                "tracesFolder=traces", "lineage=TRUE");
+
+        assertAll(
+                () -> assertTrue(nsgaii.lineage()),
+                () -> assertTrue(smsemoa.lineage(), "case-insensitive, as the other values"),
+                () -> assertTrue(nsgaii.describe().endsWith(", traces in traces, lineage log"), nsgaii.describe()),
+                () -> assertFalse(parse("algorithm=nsgaii", "maxEvaluations=100").lineage(), "off by default"),
+                () -> assertFalse(parse("algorithm=paes", "maxEvaluations=100").lineage(), "never for PAES"),
+                () -> assertFalse(new NSGAIIConfig(100, 10, nsgaii.variation(), "traces").lineage(),
+                        "the constructor of 1.3 keeps no lineage log"));
+    }
+
+    @Test
+    void aLineageLogNeedsATracesFolderAndABooleanValue() {
+        assertAll(
+                () -> assertEquals("lineage = true needs a tracesFolder, where the lineage log is written",
+                        rejection("algorithm=nsgaii", "maxEvaluations=100", "lineage=true").getMessage()),
+                () -> assertEquals("lineage must be true or false, got 'yes'",
+                        rejection("algorithm=nsgaii", "maxEvaluations=100", "tracesFolder=traces", "lineage=yes")
+                                .getMessage()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"paes", "moead"})
+    void paesAndMoeadKeepNoLineageLog(String algorithm) {
+        assertEquals("lineage is only for nsgaii and smsemoa, whose offspring come from the crossover and the "
+                + "mutation of their population; " + algorithm + " creates its own solutions",
+                rejection("algorithm=" + algorithm, "maxEvaluations=100", "tracesFolder=traces", "lineage=false")
+                        .getMessage());
     }
 
     // ── Missing and wrong values ──────────────────────────────────────────────
@@ -539,7 +577,7 @@ class AlgorithmConfigTest {
 
         assertEquals("unknown keys for nsgaii with these operators: crossover.probabilty. Valid keys: algorithm, "
                 + "maxEvaluations, populationSize, crossover, crossover.probability, crossover.distributionIndex, "
-                + "mutation, mutation.probability, mutation.distributionIndex, tracesFolder",
+                + "mutation, mutation.probability, mutation.distributionIndex, tracesFolder, lineage",
                 exception.getMessage(), "the unknown key, then every valid key in reading order");
     }
 
@@ -987,6 +1025,19 @@ class AlgorithmConfigTest {
                 AlgorithmConfig.fixedDuringRun(nsgaii, next), "both algorithms are named");
     }
 
+    @Test
+    void turningTheLineageLogOnOrOffIsForbidden() {
+        AlgorithmConfig without = parse("algorithm=nsgaii", "maxEvaluations=1000", "tracesFolder=traces");
+        AlgorithmConfig with = parse("algorithm=nsgaii", "maxEvaluations=1000", "tracesFolder=traces", "lineage=true");
+
+        assertAll(
+                () -> assertEquals(List.of("lineage cannot change during a run (false to true)"),
+                        AlgorithmConfig.fixedDuringRun(without, with)),
+                () -> assertEquals(List.of("lineage cannot change during a run (true to false)"),
+                        AlgorithmConfig.fixedDuringRun(with, without)),
+                () -> assertEquals(List.of(), AlgorithmConfig.fixedDuringRun(with, with), "the same log goes on"));
+    }
+
     // ── Descriptions ──────────────────────────────────────────────────────────
 
     @Test
@@ -1186,7 +1237,7 @@ class AlgorithmConfigTest {
                 + "ints.mutation, ints.mutation.probability, ints.mutation.distributionIndex, reals.crossover, "
                 + "reals.crossover.probability, reals.crossover.distributionIndex, reals.mutation, "
                 + "reals.mutation.probability, reals.mutation.distributionIndex, bits.crossover, bits.crossover.probability, "
-                + "bits.mutation, bits.mutation.probability, tracesFolder", exception.getMessage(),
+                + "bits.mutation, bits.mutation.probability, tracesFolder, lineage", exception.getMessage(),
                 "a file serves flat problems or one composite layout: the valid keys follow the segments");
     }
 

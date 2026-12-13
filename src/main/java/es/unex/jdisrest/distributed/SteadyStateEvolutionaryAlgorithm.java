@@ -35,8 +35,9 @@ import java.util.stream.IntStream;
  *
  * <p>Provides the shared infrastructure common to all steady-state variants (NSGA-II,
  * SMS-EMOA, MOEA/D): population management, offspring generation (selection → crossover →
- * mutation), duplicate detection via {@link #populationSignatures}, periodic trace output,
- * warm-start loading through {@link WarmStart}, and the main {@link #run()} loop that drives
+ * mutation), duplicate detection via {@link #populationSignatures}, periodic trace output, an
+ * optional lineage log ({@link #setLineage}), warm-start loading through {@link WarmStart}, and
+ * the main {@link #run()} loop that drives
  * the algorithm until the stopping criterion is met, a result reaches the optimum the problem
  * declares ({@link KnownOptimum}) or a stop is requested.
  *
@@ -168,6 +169,9 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /** The thread running {@link #run()}, whose checks of the stopping condition end the loop. */
     private volatile Thread algorithmThread;
 
+    /** The lineage log (see {@link #setLineage}), or {@code null} for none. */
+    private volatile Lineage lineage;
+
     /**
      * Sets how often traces are written: every {@code populationSize * cadence} evaluations,
      * clamped to a cadence of at least 1. The final state of the run is traced in any case (see
@@ -175,6 +179,21 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      */
     public void setTraceCadence(int cadence) {
         this.traceCadence = Math.max(1, cadence);
+    }
+
+    /**
+     * Notes in {@code lineage} every solution this class creates, with its parents and what the
+     * crossover and the mutation did to it, and what each result does to the population (see
+     * {@link Lineage}): the solutions of NSGA-II and SMS-EMOA. Off unless set. Call it before
+     * {@link #run()}; the caller closes the log once the run has ended. PAES and MOEA/D, which
+     * create their own solutions, refuse a log.
+     *
+     * @param lineage the log, or {@code null} for none
+     * @throws UnsupportedOperationException if the algorithm creates its own solutions (PAES,
+     *                                       MOEA/D) and {@code lineage} is not {@code null}
+     */
+    public void setLineage(Lineage lineage) {
+        this.lineage = lineage;
     }
 
     public SteadyStateEvolutionaryAlgorithm(String host, int port, Problem<S> problem, int populationSize,
@@ -313,13 +332,20 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
 
     /**
      * Creates one task per solution of {@link #createInitialSolutions(int)
-     * createInitialSolutions(populationSize)}, in order.
+     * createInitialSolutions(populationSize)}, in order, and notes each solution in the lineage
+     * log, if there is one ({@link #setLineage}).
      */
     @Override
     public List<ParallelTask<S>> createInitialTasks() {
         List<ParallelTask<S>> initialTaskList = new ArrayList<>();
-        createInitialSolutions(populationSize).forEach(solution ->
-            initialTaskList.add(ParallelTask.create(createTaskIdentifier(), solution)));
+        Lineage log = lineage;
+        for (S solution : createInitialSolutions(populationSize)) {
+            long task = createTaskIdentifier();
+            if (log != null) {
+                log.initial(task, evaluations, solution);
+            }
+            initialTaskList.add(ParallelTask.create(task, solution));
+        }
 
         return initialTaskList;
     }
@@ -389,6 +415,30 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
         }
     }
 
+    /**
+     * Processes a result ({@link #processComputedTask}) and, with a lineage log
+     * ({@link #setLineage}), notes whether it entered the population and which members left it.
+     * Runs on the algorithm thread, as {@code processComputedTask} does.
+     */
+    @Override
+    public void processResult(ParallelTask<S> task) {
+        Lineage log = lineage;
+        if (log == null) {
+            processComputedTask(task);
+            return;
+        }
+        Set<Long> before = populationIdentifiers();
+        processComputedTask(task);
+        log.result(task.getIdentifier(), evaluations, task.getContents().objectives(), before, populationIdentifiers());
+    }
+
+    /** The tasks of the members of the population in the lineage log. */
+    private Set<Long> populationIdentifiers() {
+        synchronized (population) {
+            return Lineage.identifiers(population);
+        }
+    }
+
     private static final int MAX_DUPLICATE_RETRIES = 1000;
 
     /**
@@ -403,19 +453,32 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * population member the pair is created again, up to 1000 attempts;
      * if the last attempt still produced a duplicate, a warning is logged and it is used anyway.
      * While the population holds two members or fewer the task holds a random solution instead.
+     * With a lineage log ({@link #setLineage}) both offspring, or the random solution, are noted
+     * in it, each with the parents it was bred from; the log does not change the random stream.
      */
     @Override
     @SuppressWarnings("unchecked")
     public ParallelTask<S> createNewTask() {
         synchronized (population) {
+            Lineage log = lineage;
             if (population.size() > 2) {
-                S sol0, sol1;
+                S sol0, sol1, crossed0, crossed1;
+                List<S> parents0, parents1;
                 boolean duplicate;
                 int attempts = 0;
                 do {
-                    List<S> offspring = crossover.execute(selection.execute(population));
-                    sol0 = (S) child(offspring, 0).copy();
-                    sol1 = (S) secondChild(offspring, () -> crossover.execute(selection.execute(population))).copy();
+                    List<S> parents = selection.execute(population);
+                    List<S> offspring = crossover.execute(parents);
+                    List<List<S>> mates = new ArrayList<>(1);  // the parents of a second mating, if any
+                    crossed0 = child(offspring, 0);
+                    crossed1 = secondChild(offspring, () -> {
+                        mates.add(selection.execute(population));
+                        return crossover.execute(mates.getFirst());
+                    });
+                    parents0 = parents;
+                    parents1 = mates.isEmpty() ? parents : mates.getFirst();
+                    sol0 = (S) crossed0.copy();
+                    sol1 = (S) crossed1.copy();
                     mutation.execute(sol0);
                     mutation.execute(sol1);
                     duplicate = solutionInThePopulation(sol0) || solutionInThePopulation(sol1);
@@ -425,17 +488,31 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
                             + MAX_DUPLICATE_RETRIES + " retries, using last generated solution");
                 }
 
-                if (JMetalRandom.getInstance().nextInt(0, 1) == 0) {
-                    pendingTaskQueue.add(ParallelTask.create(createTaskIdentifier(), sol1));
-                    return ParallelTask.create(createTaskIdentifier(), sol0);
-                } else {
-                    pendingTaskQueue.add(ParallelTask.create(createTaskIdentifier(), sol0));
-                    return ParallelTask.create(createTaskIdentifier(), sol1);
+                boolean queueSecond = JMetalRandom.getInstance().nextInt(0, 1) == 0;
+                long queued = createTaskIdentifier();
+                long handed = createTaskIdentifier();
+                if (log != null) {
+                    log.created(queueSecond ? handed : queued, Lineage.Kind.OFFSPRING, evaluations, sol0,
+                            member(parents0, 0), member(parents0, 1), crossed0);
+                    log.created(queueSecond ? queued : handed, Lineage.Kind.OFFSPRING, evaluations, sol1,
+                            member(parents1, 0), member(parents1, 1), crossed1);
                 }
+                pendingTaskQueue.add(ParallelTask.create(queued, queueSecond ? sol1 : sol0));
+                return ParallelTask.create(handed, queueSecond ? sol0 : sol1);
             } else {
-                return ParallelTask.create(createTaskIdentifier(), problem.createSolution());
+                long task = createTaskIdentifier();
+                S solution = problem.createSolution();
+                if (log != null) {
+                    log.created(task, Lineage.Kind.RANDOM, evaluations, solution, null, null, null);
+                }
+                return ParallelTask.create(task, solution);
             }
         }
+    }
+
+    /** Member {@code index} of a list, or {@code null} if it has fewer. */
+    private static <T> T member(List<T> list, int index) {
+        return list != null && index < list.size() ? list.get(index) : null;
     }
 
     protected boolean solutionInThePopulation(S sol0) {

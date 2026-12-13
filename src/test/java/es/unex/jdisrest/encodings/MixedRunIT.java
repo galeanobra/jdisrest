@@ -6,6 +6,7 @@ import es.unex.jdisrest.config.AlgorithmConfig;
 import es.unex.jdisrest.config.AlgorithmReconfiguration;
 import es.unex.jdisrest.config.ConfigHistory;
 import es.unex.jdisrest.config.ConfiguredMaster;
+import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import org.junit.jupiter.api.Test;
@@ -22,6 +23,7 @@ import org.uma.jmetal.util.binarySet.BinarySet;
 import org.uma.jmetal.util.bounds.Bounds;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -48,7 +50,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * segment changed, which applies, so the run ends on the new budget. The tasks travel as three
  * integers, two reals and eight bits, with {@code segmentSizes} [3, 2, 8], and the workers set the
  * first bit of the binary segment before they evaluate; the Python worker sends every value back
- * as a number, the bits as ints.
+ * as a number, the bits as ints. PAES, which creates its own solutions, refuses a lineage log.
  */
 @EnabledIfSystemProperty(named = "jdisrest.it", matches = "true",
         disabledReason = "an integration test: mvn verify runs it in a JVM of its own; -Djdisrest.it=true runs it alone")
@@ -220,5 +222,18 @@ class MixedRunIT extends EncodingRunScenario<CompositeSolution> {
                         "the change is saved in the traces, after 0 evaluations"),
                 () -> assertTrue(log.getLast().matches("\\S+  evaluations 0 +mixed_0\\.properties +PAES, 200 evaluations, .*"),
                         "and logged after the start: " + log));
+    }
+
+    // ── The lineage log ───────────────────────────────────────────────────────
+
+    @Test
+    void paesKeepsNoLineageLog() throws IOException {
+        try (Lineage lineage = new Lineage(OutputStream.nullOutputStream(), "test")) {
+            var exception = assertThrows(UnsupportedOperationException.class, () -> algorithm.setLineage(lineage));
+
+            assertAll(
+                    () -> assertEquals("PAES creates its own solutions: it keeps no lineage log", exception.getMessage()),
+                    () -> assertDoesNotThrow(() -> algorithm.setLineage(null), "no log is no change"));
+        }
     }
 }

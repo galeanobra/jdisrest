@@ -80,6 +80,17 @@ public interface SteadyStateAlgorithm<T extends ParallelTask<?>, R> {
     void processComputedTask(T task);
 
     /**
+     * Processes a result in the loop of {@link #run()}: {@link #processComputedTask} by default.
+     * An algorithm overrides it to wrap the processing, for instance to note what the result did
+     * to its population, and calls {@code processComputedTask} itself.
+     *
+     * @param task the completed task returned by {@link #waitForComputedTask()}
+     */
+    default void processResult(T task) {
+        processComputedTask(task);
+    }
+
+    /**
      * Enqueues a single task so that an idle worker can claim it via
      * {@code GET /api/v1/tasks/next}.
      *
@@ -175,7 +186,8 @@ public interface SteadyStateAlgorithm<T extends ParallelTask<?>, R> {
      *     <ol>
      *       <li>Block until a worker returns a result ({@link #waitForComputedTask()}); stop
      *           if it returns {@code null}.</li>
-     *       <li>Process the result ({@link #processComputedTask(ParallelTask)}).</li>
+     *       <li>Process the result ({@link #processResult}, which calls
+     *           {@link #processComputedTask(ParallelTask)}).</li>
      *       <li>Update progress counters ({@link #updateProgress()}).</li>
      *     </ol>
      *   </li>
@@ -200,7 +212,7 @@ public interface SteadyStateAlgorithm<T extends ParallelTask<?>, R> {
             if (computedTask == null) {
                 break;  // stopped or interrupted while waiting: nothing to process
             }
-            processComputedTask(computedTask);
+            processResult(computedTask);
             updateProgress();
         }
     }

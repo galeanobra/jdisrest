@@ -13,7 +13,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * The default {@link SteadyStateAlgorithm#run()} loop: a {@code null} from
  * {@code waitForComputedTask()} (stopped or interrupted master) and a requested stop must end
  * it, instead of passing {@code null} to {@code processComputedTask()} or waiting for results
- * that never come.
+ * that never come; each result goes through {@code processResult()}, which processes it by
+ * default.
  */
 class SteadyStateAlgorithmTest {
 
@@ -28,6 +29,7 @@ class SteadyStateAlgorithmTest {
         final Deque<ParallelTask<Integer>> results = new ArrayDeque<>();
         final int stopAfter;
         int waits;
+        int throughProcessResult;
         int processed;
         int progressUpdates;
         boolean progressInitialized;
@@ -55,6 +57,12 @@ class SteadyStateAlgorithmTest {
         }
 
         @Override
+        public void processResult(ParallelTask<Integer> task) {
+            throughProcessResult++;
+            SteadyStateAlgorithm.super.processResult(task);
+        }
+
+        @Override
         public void processComputedTask(ParallelTask<Integer> task) {
             assertNotNull(task, "processComputedTask() must never receive null");
             processed++;
@@ -75,7 +83,8 @@ class SteadyStateAlgorithmTest {
         algorithm.run();
 
         assertTrue(algorithm.progressInitialized);
-        assertEquals(2, algorithm.processed, "every real result must be processed");
+        assertEquals(2, algorithm.throughProcessResult, "every real result goes through processResult()");
+        assertEquals(2, algorithm.processed, "every real result must be processed, by default through processResult()");
         assertEquals(2, algorithm.progressUpdates, "progress follows processed results only");
         assertEquals(3, algorithm.waits, "the loop ends at the first null");
     }

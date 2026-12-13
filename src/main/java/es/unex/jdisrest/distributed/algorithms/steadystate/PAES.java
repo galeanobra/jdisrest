@@ -1,5 +1,6 @@
 package es.unex.jdisrest.distributed.algorithms.steadystate;
 
+import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import org.uma.jmetal.component.catalogue.common.termination.Termination;
 import org.uma.jmetal.operator.mutation.MutationOperator;
@@ -154,6 +155,20 @@ public class PAES<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorith
     }
 
     // ── Task flow ────────────────────────────────────────────────────────────
+
+    /**
+     * Refuses a lineage log: PAES creates its own solutions, which the log of
+     * {@link SteadyStateEvolutionaryAlgorithm} does not follow.
+     *
+     * @param lineage {@code null}, which changes nothing
+     * @throws UnsupportedOperationException if {@code lineage} is not {@code null}
+     */
+    @Override
+    public void setLineage(Lineage lineage) {
+        if (lineage != null) {
+            throw new UnsupportedOperationException("PAES creates its own solutions: it keeps no lineage log");
+        }
+    }
 
     /**
      * A (1+1) strategy starts from a single solution, the first one of a warm start if there is

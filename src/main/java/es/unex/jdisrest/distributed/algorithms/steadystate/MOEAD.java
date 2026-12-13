@@ -1,5 +1,6 @@
 package es.unex.jdisrest.distributed.algorithms.steadystate;
 
+import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import org.uma.jmetal.component.catalogue.common.termination.Termination;
 import org.uma.jmetal.operator.crossover.CrossoverOperator;
@@ -232,6 +233,20 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
         for (int i = 0; i < populationSize; i++) {
             final int row = i;
             neighbor[i] = IntStream.range(0, populationSize).boxed().sorted(Comparator.comparingDouble(j -> dist[row][j])).limit(T).mapToInt(Integer::intValue).toArray();
+        }
+    }
+
+    /**
+     * Refuses a lineage log: MOEA/D creates its own solutions, which the log of
+     * {@link SteadyStateEvolutionaryAlgorithm} does not follow.
+     *
+     * @param lineage {@code null}, which changes nothing
+     * @throws UnsupportedOperationException if {@code lineage} is not {@code null}
+     */
+    @Override
+    public void setLineage(Lineage lineage) {
+        if (lineage != null) {
+            throw new UnsupportedOperationException("MOEA/D creates its own solutions: it keeps no lineage log");
         }
     }
 

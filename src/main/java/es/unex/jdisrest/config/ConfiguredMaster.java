@@ -7,6 +7,7 @@ import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.SolutionLayout.UnsupportedProblemException;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
+import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
@@ -95,9 +96,11 @@ import java.util.stream.Collectors;
  *       30 seconds.</li>
  *   <li>The traces folder, if the file names one, receives the configuration (see
  *       {@link ConfigHistory}), and the log of the results the master accepts,
- *       {@value ResultLog#FILE}, is opened there (see {@link ResultLog}). This happens after the
- *       algorithm is built, so that a run that fails to start leaves no record; a log that
- *       cannot be opened is reported with a warning, and the run goes on without it.</li>
+ *       {@value ResultLog#FILE}, is opened there (see {@link ResultLog}), with the lineage log,
+ *       {@value Lineage#FILE}, if the file sets {@code lineage = true} (see {@link Lineage}).
+ *       This happens after the algorithm is built, so that a run that fails to start leaves no
+ *       record; a log that cannot be opened is reported with a warning, and the run goes on
+ *       without it.</li>
  *   <li>An {@link AlgorithmReconfiguration} is registered, so {@code GET /api/v1/config}
  *       returns the configuration in use and {@code POST /api/v1/config} changes it, read for the
  *       same layout. It comes after {@code init}, which would otherwise overwrite the budget of a
@@ -113,8 +116,8 @@ import java.util.stream.Collectors;
  *       before the close got {@code 410} and stopped; those still evaluating find the master
  *       gone and stop after their failed heartbeats or requests, typically 10 to 25 s later
  *       (the bundled Python worker started from the endpoint file then sees the file deleted
- *       and ends as finished, not as having lost its master). The log of results is closed
- *       afterwards, when no result can arrive.</li>
+ *       and ends as finished, not as having lost its master). The log of results and the
+ *       lineage log are closed afterwards, when no result can arrive.</li>
  * </ol>
  *
  * <p>Every failure is caught and turned into status 1, and {@link #main} always ends in
@@ -329,6 +332,7 @@ public final class ConfiguredMaster {
         // The configuration was read for the layout of this problem: build it without reading it again.
         SteadyStateEvolutionaryAlgorithm<S> algorithm = build(launch.host(), launch.port(), problem, config);
         ResultLog results = null;
+        Lineage lineage = null;
         try {
             MasterFacade.init(config.maxEvaluations(), STATUS_FILE_INTERVAL_S);
             try {
@@ -341,6 +345,7 @@ public final class ConfiguredMaster {
                         + ") — running without the record");
             }
             results = openResultLog(config.tracesFolder());
+            lineage = openLineage(algorithm, config);
             MasterFacade.setConfigurationHandler(new AlgorithmReconfiguration(algorithm, config, config.layout(),
                     problem.numberOfObjectives(), history));
             algorithm.run();
@@ -353,6 +358,34 @@ public final class ConfiguredMaster {
         } finally {
             shutDown(algorithm);
             closeResultLog(results);
+            if (lineage != null) {
+                lineage.close();
+            }
+        }
+    }
+
+    /**
+     * Opens the lineage log ({@link Lineage}) in the traces folder of a configuration with
+     * {@code lineage = true} and gives it to the algorithm, before the algorithm creates its first
+     * solution.
+     *
+     * @param algorithm the algorithm of the run
+     * @param config    its configuration
+     * @return the log, or {@code null} if the configuration keeps none or it cannot be opened,
+     *         which is logged as a warning
+     */
+    private static Lineage openLineage(SteadyStateEvolutionaryAlgorithm<?> algorithm, AlgorithmConfig config) {
+        if (!config.lineage() || config.tracesFolder() == null) {
+            return null;
+        }
+        Path file = Path.of(config.tracesFolder(), Lineage.FILE);
+        try {
+            Lineage lineage = Lineage.open(file);
+            algorithm.setLineage(lineage);
+            return lineage;
+        } catch (IOException e) {
+            Log.warn("Could not open the lineage log " + file + " (" + e + ") — running without it");
+            return null;
         }
     }
 
@@ -473,7 +506,10 @@ public final class ConfiguredMaster {
      * and mutation are those of the configuration's {@link Variation}: the operators of the single
      * segment of a problem that is not composite, or composite operators of those of each segment.
      * The stopping criterion is a {@link TerminationByEvaluations} of {@code maxEvaluations}, which
-     * an {@link AlgorithmReconfiguration} can replace.
+     * an {@link AlgorithmReconfiguration} can replace. The logs of a run are not opened here: a
+     * program that wants the lineage log of a configuration with {@code lineage = true} opens it
+     * with {@link Lineage#open} and gives it to {@link SteadyStateEvolutionaryAlgorithm#setLineage}
+     * before the run, as {@link #run} does, and closes it afterwards.
      *
      * <p>The configuration must have been read for the layout of the problem's solutions, which is
      * checked first, so that the operators fit them: a {@link DoubleProblem} is checked as by the

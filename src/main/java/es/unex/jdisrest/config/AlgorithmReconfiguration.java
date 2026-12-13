@@ -38,11 +38,12 @@ import java.util.Objects;
  * size, the number of values of the SMS-EMOA points). For a composite problem it therefore needs
  * the prefixed keys of each segment, and a key without a prefix is unknown. It must describe the
  * same algorithm, with the same population or archive size, MOEA/D weights and neighborhood size,
- * and traces folder (see {@link AlgorithmConfig#fixedDuringRun}), and a {@code maxEvaluations}
- * greater than the evaluations already done. Everything else comes from the new text, so a key
- * left out takes its default value, as when the run starts. The new operators of each segment
- * and PAES, MOEA/D or SMS-EMOA settings apply from then on: to the tasks created and, for the
- * MOEA/D replacement and the box of the SMS-EMOA contributions, to the results that arrive.
+ * traces folder and lineage log (see {@link AlgorithmConfig#fixedDuringRun}), and a
+ * {@code maxEvaluations} greater than the evaluations already done. Everything else comes from
+ * the new text, so a key left out takes its default value, as when the run starts. The new
+ * operators of each segment and PAES, MOEA/D or SMS-EMOA settings apply from then on: to the
+ * tasks created and, for the MOEA/D replacement and the box of the SMS-EMOA contributions, to the
+ * results that arrive.
  *
  * <h2>An evaluation budget</h2>
  * <p>Every change installs a {@link TerminationByEvaluations} with the new {@code maxEvaluations}
