@@ -208,8 +208,15 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * {@link HypervolumeStagnation#reconfigure} changes its settings during the run.
      *
      * @param stagnation the criterion, with an empty front, or {@code null} for none
+     * @throws IllegalArgumentException if the box of {@code stagnation} has another number of
+     *                                  objectives than the problem; nothing changes then
      */
     public void setStagnation(HypervolumeStagnation stagnation) {
+        if (stagnation != null && stagnation.box().numberOfObjectives() != problem.numberOfObjectives()) {
+            throw new IllegalArgumentException("the box of the stagnation criterion has "
+                    + stagnation.box().numberOfObjectives() + " objectives, but the problem has "
+                    + problem.numberOfObjectives());
+        }
         this.stagnation = stagnation;
         if (stagnation != null) {
             Log.info("The run ends after " + stagnation.describe());

@@ -312,6 +312,19 @@ class HypervolumeStagnationTest {
     }
 
     @Test
+    void anAlgorithmRefusesABoxWithAnotherNumberOfObjectives() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = algorithm(null, 100);
+        var criterion = new HypervolumeStagnation(3, new double[] {0, 0, 0}, new double[] {1, 1, 1}, 0.0);
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> algorithm.setStagnation(criterion));
+
+        assertAll(
+                () -> assertEquals("the box of the stagnation criterion has 3 objectives, but the problem has 2",
+                        exception.getMessage()),
+                () -> assertNull(algorithm.getStagnation(), "nothing changes"));
+    }
+
+    @Test
     void theDescriptionGivesTheSettings() {
         var criterion = new HypervolumeStagnation(3000, new double[] {0, 0}, new double[] {1, 2}, 0.0);
 

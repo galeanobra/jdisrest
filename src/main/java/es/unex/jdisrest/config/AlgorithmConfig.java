@@ -128,10 +128,12 @@ import java.util.stream.Collectors;
  * <p>Every value is checked before anything starts: ranges, the rules of each operator, the
  * operator constructors themselves (each operator is built once while parsing) and, with the
  * methods that take the problem, the MOEA/D lattice size and the number of values of the
- * SMS-EMOA points against the number of objectives. A configuration that loads therefore builds
- * its algorithm, and the error of one that does not names the key. The overloads that take only
- * the number of variables or the layout check everything but those two, which the MOEA/D and
- * SMS-EMOA constructors check again before their servers start.
+ * SMS-EMOA points and of the stagnation points against the number of objectives. A
+ * configuration that loads therefore builds its algorithm, and the error of one that does not
+ * names the key. The overloads that take only the number of variables or the layout check
+ * everything but those three: the MOEA/D and SMS-EMOA constructors check theirs again before
+ * their servers start, and {@link SteadyStateEvolutionaryAlgorithm#setStagnation} the
+ * stagnation points when it gets the criterion.
  *
  * <p>The methods that take a problem read its layout with {@link SolutionLayout#of}: a
  * {@link DoubleProblem} draws no random number, as in 1.2, while any other problem creates one
