@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * The fixed box of {@link HypervolumeSelection}: which points make one, the contributions measured
  * in it (normalized, with one, two and more objectives, beyond the reference point and beyond the
- * ideal point), and which solution SMS-EMOA discards.
+ * ideal point), which solution SMS-EMOA discards, and the hypervolume of a front in the box.
  */
 class HypervolumeSelectionTest {
 
@@ -208,5 +208,67 @@ class HypervolumeSelectionTest {
                 () -> assertEquals(0, BOX.objectiveBeyondIdeal(point(-1, 9))),
                 () -> assertEquals(-1, BOX.objectiveBeyondIdeal(point(0, 10)), "on the ideal point is not beyond it"),
                 () -> assertEquals(-1, BOX.objectiveBeyondIdeal(point(Double.NaN, 40)), "not a number is not better"));
+    }
+
+    // ── The hypervolume of a front ────────────────────────────────────────────
+
+    @Test
+    void theHypervolumeOfAFrontIsMeasuredInTheNormalizedBox() {
+        // (1, 20) is halfway between the points of BOX in both objectives, (0.4, 26) normalizes to
+        // (0.2, 0.8), and (1.5, 25) to (0.75, 0.75), which (1, 20) betters.
+        assertAll(
+                () -> assertEquals(0.25, BOX.hypervolume(List.of(point(1, 20))), DELTA),
+                () -> assertEquals(1.0, BOX.hypervolume(List.of(point(0, 10))), DELTA, "the ideal point fills the box"),
+                () -> assertEquals(0.31, BOX.hypervolume(List.of(point(1, 20), point(0.4, 26))), DELTA,
+                        "the region the solutions better, counted once"),
+                () -> assertEquals(0.25, BOX.hypervolume(List.of(point(1, 20), point(1.5, 25))), DELTA,
+                        "a solution another one betters adds nothing"),
+                () -> assertEquals(0.0, BOX.hypervolume(List.of()), "no solution"));
+    }
+
+    @Test
+    void solutionsOnOrBeyondTheReferencePointOrNotANumberAddNothing() {
+        assertAll(
+                () -> assertEquals(0.0, BOX.hypervolume(List.of(point(2, 20), point(1, 30), point(3, 40)))),
+                () -> assertEquals(0.25, BOX.hypervolume(List.of(point(1, 20), point(0.5, 31))), DELTA),
+                () -> assertEquals(0.25, BOX.hypervolume(List.of(point(1, 20), point(Double.NaN, 12))), DELTA),
+                () -> assertEquals(0.0, BOX.hypervolume(List.of(point(Double.NEGATIVE_INFINITY, 12))),
+                        "infinitely far, as for the contributions"));
+    }
+
+    @Test
+    void aSolutionBeyondTheIdealPointCountsAsFarAsItGoes() {
+        // (-1, 10) normalizes to (-0.5, 0): the box is not clipped, so the hypervolume exceeds 1.
+        assertEquals(1.5, BOX.hypervolume(List.of(point(-1, 10))), DELTA);
+    }
+
+    @Test
+    void oneThreeAndFourObjectivesAreMeasuredToo() {
+        var one = new HypervolumeSelection(new double[] {10}, new double[] {20});
+        var three = new HypervolumeSelection(new double[] {0, 0, 0}, new double[] {1, 1, 1});
+        var four = new HypervolumeSelection(new double[] {0, 10, -1, 0}, new double[] {2, 30, 1, 100});
+
+        assertAll(
+                () -> assertEquals(0.75, one.hypervolume(List.of(point(15), point(12.5), point(19))), DELTA,
+                        "the best value"),
+                () -> assertEquals(0.0, one.hypervolume(List.of(point(20), point(25))), "on or beyond the reference"),
+                () -> assertEquals(0.1875, three.hypervolume(List.of(point(0.5, 0.5, 0.5), point(0, 0.5, 0.75))),
+                        DELTA),
+                () -> assertEquals(0.0625, four.hypervolume(List.of(point(1, 20, 0, 50))), DELTA,
+                        "halfway in every objective"));
+    }
+
+    @Test
+    void theHypervolumeLeavesTheFrontAsItIs() {
+        double[] solution = point(1, 20);
+
+        BOX.hypervolume(List.of(solution));
+
+        assertArrayEquals(point(1, 20), solution);
+    }
+
+    @Test
+    void aFrontWithAnotherNumberOfObjectivesIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> BOX.hypervolume(List.of(point(1, 20, 3))));
     }
 }

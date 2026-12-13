@@ -39,7 +39,8 @@ import java.util.stream.IntStream;
  * optional lineage log ({@link #setLineage}), warm-start loading through {@link WarmStart}, and
  * the main {@link #run()} loop that drives
  * the algorithm until the stopping criterion is met, a result reaches the optimum the problem
- * declares ({@link KnownOptimum}) or a stop is requested.
+ * declares ({@link KnownOptimum}), the hypervolume of the front of the results stagnates (an
+ * optional {@link HypervolumeStagnation}, see {@link #setStagnation}) or a stop is requested.
  *
  * <p>Concrete subclasses override {@link #processComputedTask} to implement their specific
  * environmental selection criterion (e.g., crowding-distance ranking for NSGA-II or
@@ -172,6 +173,9 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /** The lineage log (see {@link #setLineage}), or {@code null} for none. */
     private volatile Lineage lineage;
 
+    /** The stagnation criterion (see {@link #setStagnation}), or {@code null} for none. */
+    private volatile HypervolumeStagnation stagnation;
+
     /**
      * Sets how often traces are written: every {@code populationSize * cadence} evaluations,
      * clamped to a cadence of at least 1. The final state of the run is traced in any case (see
@@ -194,6 +198,31 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      */
     public void setLineage(Lineage lineage) {
         this.lineage = lineage;
+    }
+
+    /**
+     * Ends the run once the hypervolume of the front of its results stagnates, besides the
+     * stopping criterion: every result the algorithm processes is recorded in {@code stagnation}
+     * after it has been processed, and the run ends, as when the termination is met, once
+     * {@link HypervolumeStagnation#isStagnant()}. Off unless set. Call it before {@link #run()};
+     * {@link HypervolumeStagnation#reconfigure} changes its settings during the run.
+     *
+     * @param stagnation the criterion, with an empty front, or {@code null} for none
+     */
+    public void setStagnation(HypervolumeStagnation stagnation) {
+        this.stagnation = stagnation;
+        if (stagnation != null) {
+            Log.info("The run ends after " + stagnation.describe());
+        }
+    }
+
+    /**
+     * The stagnation criterion of the run.
+     *
+     * @return the criterion of {@link #setStagnation}, or {@code null} for none
+     */
+    public HypervolumeStagnation getStagnation() {
+        return stagnation;
     }
 
     public SteadyStateEvolutionaryAlgorithm(String host, int port, Problem<S> problem, int populationSize,
@@ -416,20 +445,29 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     }
 
     /**
-     * Processes a result ({@link #processComputedTask}) and, with a lineage log
-     * ({@link #setLineage}), notes whether it entered the population and which members left it.
-     * Runs on the algorithm thread, as {@code processComputedTask} does.
+     * Processes a result ({@link #processComputedTask}); with a lineage log ({@link #setLineage}),
+     * notes whether it entered the population and which members left it; and with a stagnation
+     * criterion ({@link #setStagnation}), records it there. Runs on the algorithm thread, as
+     * {@code processComputedTask} does.
      */
     @Override
     public void processResult(ParallelTask<S> task) {
         Lineage log = lineage;
-        if (log == null) {
-            processComputedTask(task);
-            return;
-        }
-        Set<Long> before = populationIdentifiers();
+        Set<Long> before = log == null ? null : populationIdentifiers();
         processComputedTask(task);
-        log.result(task.getIdentifier(), evaluations, task.getContents().objectives(), before, populationIdentifiers());
+        if (log != null) {
+            log.result(task.getIdentifier(), evaluations, task.getContents().objectives(), before,
+                    populationIdentifiers());
+        }
+        HypervolumeStagnation criterion = stagnation;
+        if (criterion != null && !criterion.isStagnant()) {
+            criterion.record(task.getContents());
+            if (criterion.isStagnant()) {
+                Log.info("Result " + evaluations + ": the hypervolume of the front, " + criterion.hypervolume()
+                        + ", has not grown by more than " + criterion.minImprovement() + " in "
+                        + criterion.evaluations() + " evaluations — the run ends");
+            }
+        }
     }
 
     /** The tasks of the members of the population in the lineage log. */
@@ -659,16 +697,17 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /**
      * Whether the run must go on: {@link #run()} has not finished, no stop has been requested
      * ({@link #requestStop()}), no result has reached the optimum the problem declares
-     * ({@link KnownOptimum}) and {@link #termination} is not met.
+     * ({@link KnownOptimum}), the stagnation criterion, if any, is not met
+     * ({@link #setStagnation}) and {@link #termination} is not met.
      *
      * <p>Called by the algorithm thread after every result, and by REST threads before they
      * create a task and whenever they ask {@link #isFinished()}. The first two checks
      * short-circuit the termination, so once the run has finished or a stop has been requested
-     * the termination is no longer consulted. On the algorithm thread a met termination, or a
-     * reached optimum, marks the run finished, under the lock {@link #setTermination} takes, so
-     * that the last check of the loop and a new criterion cannot cross. Subclasses that override
-     * this method should combine their condition with {@code super.stoppingConditionIsNotMet()}
-     * to keep these guarantees.
+     * the termination is no longer consulted. On the algorithm thread a met termination, a
+     * reached optimum or a stagnation marks the run finished, under the lock
+     * {@link #setTermination} takes, so that the last check of the loop and a new criterion
+     * cannot cross. Subclasses that override this method should combine their condition with
+     * {@code super.stoppingConditionIsNotMet()} to keep these guarantees.
      *
      * <p>Before the master is ready ({@link #isReady()}) a REST thread gets {@code true} without
      * consulting the termination: until {@link #initProgress()} has filled {@link #attributes},
@@ -681,16 +720,22 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
             return false;
         }
         if (Thread.currentThread() != algorithmThread) {
-            return !optimumReached && (!ready || !termination.isMet(attributes));
+            return !optimumReached && !stagnated() && (!ready || !termination.isMet(attributes));
         }
         synchronized (terminationLock) {
-            if (optimumReached || termination.isMet(attributes)) {
+            if (optimumReached || stagnated() || termination.isMet(attributes)) {
                 runFinished = true;
                 return false;
             }
             ready = true;
             return true;
         }
+    }
+
+    /** Whether the stagnation criterion, if any, is met. */
+    private boolean stagnated() {
+        HypervolumeStagnation criterion = stagnation;
+        return criterion != null && criterion.isStagnant();
     }
 
     /**
@@ -727,13 +772,13 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * Checks that the problem's encoding can travel over the wire, records the start time and
      * runs the steady-state loop of {@link SteadyStateAlgorithm#run()}.
      *
-     * <p>However the loop ends — termination met, optimum reached, stop requested, interrupted,
-     * or an exception — the run is marked finished on the way out, so {@link #isFinished()} is
-     * {@code true} from then on and workers are told to stop instead of being handed tasks nobody
-     * will collect.
+     * <p>However the loop ends — termination met, optimum reached, stagnation, stop requested,
+     * interrupted, or an exception — the run is marked finished on the way out, so
+     * {@link #isFinished()} is {@code true} from then on and workers are told to stop instead of
+     * being handed tasks nobody will collect.
      *
-     * <p>When the loop ends normally (termination met, optimum reached, stop requested or
-     * interrupted), {@link #saveTrace()} is called once more and writes a final snapshot, unless
+     * <p>When the loop ends normally (termination met, optimum reached, stagnation, stop requested
+     * or interrupted), {@link #saveTrace()} is called once more and writes a final snapshot, unless
      * one was just written at the same evaluation count or no result was processed: the run's
      * last state is traced even when the budget is not a multiple of the trace period or a stop
      * ended the run early. A run that throws writes no final snapshot, and a final snapshot that

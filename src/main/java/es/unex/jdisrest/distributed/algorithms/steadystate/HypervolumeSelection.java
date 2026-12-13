@@ -3,13 +3,16 @@ package es.unex.jdisrest.distributed.algorithms.steadystate;
 import org.uma.jmetal.qualityindicator.impl.hypervolume.HypervolumeContribution2D;
 import org.uma.jmetal.qualityindicator.impl.hypervolume.impl.WFGHypervolume;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 /**
  * The hypervolume contributions by which {@link SMSEMOA} discards a solution, measured in a fixed
  * box between an ideal point and a reference point instead of between the extremes of the
- * population, so that the run optimizes the same hypervolume whatever its population holds.
+ * population, so that the run optimizes the same hypervolume whatever its population holds. The
+ * hypervolume of a set in the same box ({@link #hypervolume}) measures how far a run has got:
+ * {@link es.unex.jdisrest.distributed.HypervolumeStagnation} watches it grow.
  *
  * <p>Each objective is normalized as {@code (f - ideal) / (reference - ideal)}: the ideal point
  * becomes the origin and the reference point (1, ..., 1), so every objective weighs the same
@@ -24,8 +27,10 @@ import java.util.List;
  * <p>The exclusive contributions of the solutions that count come from jMetal: its
  * {@code HypervolumeContribution2D} for two objectives and its {@link WFGHypervolume} for more,
  * which keeps its working state in static fields, so that calculation is serialized on this
- * class. With one objective, the best solution contributes the gap to the next value, or to the
- * reference point when it is alone, unless another solution shares its value.
+ * class; so is the hypervolume of a set of two objectives or more, which is the WFG one. With one
+ * objective, the best solution contributes the gap to the next value, or to the reference point
+ * when it is alone, unless another solution shares its value, and the hypervolume of a set is
+ * the gap between its best value and the reference point.
  *
  * <p>Instances are immutable: a running {@link SMSEMOA} replaces its box with another.
  */
@@ -151,6 +156,45 @@ public final class HypervolumeSelection {
             contributions[counting[j]] = exclusive[j];
         }
         return contributions;
+    }
+
+    /**
+     * The hypervolume of a set of solutions in the normalized box: the volume of the part of the
+     * box that they dominate, 1 for a solution on the ideal point. The solutions that do not count
+     * add nothing, and a value better than the ideal point enlarges the volume, as it enlarges a
+     * contribution (see the class description).
+     *
+     * @param objectives the objectives of each solution
+     * @return the hypervolume, 0 if no solution counts
+     * @throws IllegalArgumentException if a solution has another number of objectives
+     */
+    public double hypervolume(List<double[]> objectives) {
+        List<double[]> inside = new ArrayList<>();
+        for (double[] solution : objectives) {
+            double[] normalized = normalize(solution);
+            boolean counts = true;
+            for (double value : normalized) {
+                counts &= value < 1.0;
+            }
+            if (counts) {
+                inside.add(normalized);
+            }
+        }
+        if (inside.isEmpty()) {
+            return 0.0;
+        }
+        if (idealPoint.length == 1) {
+            double best = 1.0;
+            for (double[] point : inside) {
+                best = Math.min(best, point[0]);
+            }
+            return 1.0 - best;
+        }
+        double[] reference = new double[idealPoint.length];
+        Arrays.fill(reference, 1.0);
+        synchronized (HypervolumeSelection.class) {
+            return new WFGHypervolume(reference).compute(inside.toArray(double[][]::new));
+        }
     }
 
     /**

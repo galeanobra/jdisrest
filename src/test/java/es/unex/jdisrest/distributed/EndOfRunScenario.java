@@ -120,6 +120,16 @@ abstract class EndOfRunScenario {
     abstract int used();
 
     /**
+     * Keys the configuration of the run has besides the algorithm, the budget and the population,
+     * one per line.
+     *
+     * @return none by default
+     */
+    String moreKeys() {
+        return "";
+    }
+
+    /**
      * Ends the run, called while the algorithm thread is held after its {@link #used()}-th
      * result: the run is over once that thread is released.
      */
@@ -132,7 +142,7 @@ abstract class EndOfRunScenario {
         System.setProperty("jdisrest.dataPath", dataPath.toString());
         System.setProperty("server.address", "127.0.0.1");  // only this machine can reach the master
         AlgorithmConfig config = AlgorithmConfig.parseText("algorithm = nsgaii\nmaxEvaluations = " + budget()
-                + "\npopulationSize = " + POPULATION_SIZE + "\n", problem);
+                + "\npopulationSize = " + POPULATION_SIZE + "\n" + moreKeys(), problem);
         algorithm = ConfiguredMaster.createAlgorithm("127.0.0.1", 0, problem, config);  // port 0: a free one
         algorithm.setMaxTaskFailures(1);  // a failure report that counted would discard its task at once
         url = JSON.readTree(Files.readString(dataPath.resolve(AbstractMaster.ENDPOINT_FILE_NAME)))

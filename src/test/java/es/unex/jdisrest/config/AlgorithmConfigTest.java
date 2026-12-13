@@ -4,8 +4,10 @@ import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.StagnationConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
+import es.unex.jdisrest.distributed.HypervolumeStagnation;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEADWeights;
 import es.unex.jdisrest.distributed.algorithms.steadystate.PAES;
@@ -378,7 +380,7 @@ class AlgorithmConfigTest {
         List<Double> ideal = new ArrayList<>(List.of(0.0, 0.0));
         var config = new SMSEMOAConfig(100, 10, ideal, List.of(1.0, 1.0),
                 assertInstanceOf(SMSEMOAConfig.class, parse("algorithm=smsemoa", "maxEvaluations=100",
-                        "idealPoint=0,0", "referencePoint=1,1")).variation(), null, false);
+                        "idealPoint=0,0", "referencePoint=1,1")).variation(), null, false, null);
 
         ideal.set(0, -5.0);
 
@@ -403,7 +405,8 @@ class AlgorithmConfigTest {
         assertEquals("unknown keys for smsemoa with these operators: referencePiont. Valid keys: algorithm, "
                 + "maxEvaluations, populationSize, idealPoint, referencePoint, crossover, crossover.probability, "
                 + "crossover.distributionIndex, mutation, mutation.probability, mutation.distributionIndex, tracesFolder, "
-                + "lineage", exception.getMessage(), "the unknown key, then every valid key in reading order");
+                + "lineage, stagnation.evaluations", exception.getMessage(),
+                "the unknown key, then every valid key in reading order");
     }
 
     // ── Lineage ───────────────────────────────────────────────────────────────
@@ -442,6 +445,104 @@ class AlgorithmConfigTest {
                 + "mutation of their population; " + algorithm + " creates its own solutions",
                 rejection("algorithm=" + algorithm, "maxEvaluations=100", "tracesFolder=traces", "lineage=false")
                         .getMessage());
+    }
+
+    // ── Stagnation ────────────────────────────────────────────────────────────
+
+    /** The entries of a file for {@code algorithm}, with the points SMS-EMOA needs, then these. */
+    static String[] file(String algorithm, String... entries) {
+        List<String> file = new ArrayList<>(List.of("algorithm=" + algorithm, "maxEvaluations=1000"));
+        if (algorithm.equals("smsemoa")) {
+            file.addAll(List.of("idealPoint=0,0", "referencePoint=1,1"));
+        }
+        file.addAll(List.of(entries));
+        return file.toArray(String[]::new);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nsgaii", "paes", "moead", "smsemoa"})
+    void everyAlgorithmCanEndOnStagnation(String algorithm) {
+        var config = parse(file(algorithm, "stagnation.evaluations=3000", "stagnation.idealPoint=0, -1",
+                "stagnation.referencePoint=1, 2.5", "stagnation.minImprovement=1e-4"));
+        var byDefault = parse(file(algorithm, "stagnation.evaluations=50", "stagnation.idealPoint=0,0",
+                "stagnation.referencePoint=1,1"));
+
+        assertAll(
+                () -> assertEquals(new StagnationConfig(3000, List.of(0.0, -1.0), List.of(1.0, 2.5), 1e-4),
+                        config.stagnation()),
+                () -> assertEquals(0.0, byDefault.stagnation().minImprovement(), "any growth improves by default"),
+                () -> assertNull(parse(file(algorithm)).stagnation(), "only the budget ends a run by default"));
+    }
+
+    @Test
+    void theConstructorsOf13HaveNoStagnationCriterion() {
+        var nsgaii = assertInstanceOf(NSGAIIConfig.class, parse(file("nsgaii", "tracesFolder=traces")));
+        var paes = assertInstanceOf(PAESConfig.class, parse(file("paes", "archiveSelectionProbability=0.5")));
+        var moead = assertInstanceOf(MOEADConfig.class, parse(file("moead", "normalizeObjectives=true")));
+
+        assertAll(
+                () -> assertEquals(nsgaii, new NSGAIIConfig(nsgaii.maxEvaluations(), nsgaii.populationSize(),
+                        nsgaii.variation(), nsgaii.tracesFolder())),
+                () -> assertEquals(paes, new PAESConfig(paes.maxEvaluations(), paes.archiveSize(), paes.variation(),
+                        paes.archiveSelectionProbability(), paes.resultSource(), paes.tracesFolder())),
+                () -> assertEquals(moead, new MOEADConfig(moead.maxEvaluations(), moead.populationSize(), moead.weights(),
+                        moead.neighborSize(), moead.neighborhoodSelectionProbability(),
+                        moead.maximumNumberOfReplacedSolutions(), moead.aggregation(), moead.normalizeObjectives(),
+                        moead.variation(), moead.tracesFolder())));
+    }
+
+    @Test
+    void wrongStagnationKeysAreRejectedWithTheReason() {
+        String window = "stagnation.evaluations=100";
+        String ideal = "stagnation.idealPoint=0,0";
+        String reference = "stagnation.referencePoint=1,1";
+        String needsWindow = " needs stagnation.evaluations, the evaluations without an improvement after which the "
+                + "run ends";
+
+        assertAll(
+                () -> assertEquals("stagnation.idealPoint" + needsWindow,
+                        rejection(file("nsgaii", ideal, reference)).getMessage()),
+                () -> assertEquals("stagnation.minImprovement" + needsWindow,
+                        rejection(file("paes", "stagnation.minImprovement=0.1")).getMessage()),
+                () -> assertEquals("stagnation.evaluations must be a positive integer, got '0'",
+                        rejection(file("nsgaii", "stagnation.evaluations=0", ideal, reference)).getMessage()),
+                () -> assertEquals("stagnation.idealPoint is required by stagnation.evaluations: one number per "
+                        + "objective, separated by commas", rejection(file("moead", window, reference)).getMessage()),
+                () -> assertEquals("stagnation.referencePoint is required by stagnation.evaluations: one number per "
+                        + "objective, separated by commas", rejection(file("smsemoa", window, ideal)).getMessage()),
+                () -> assertEquals("stagnation.referencePoint must be numbers separated by commas, got '1,x'",
+                        rejection(file("nsgaii", window, ideal, "stagnation.referencePoint=1,x")).getMessage()),
+                () -> assertEquals("stagnation.idealPoint and stagnation.referencePoint: the reference point must be "
+                        + "greater than the ideal point in every objective, got [0.0, 0.0] and [1.0, 0.0]",
+                        rejection(file("nsgaii", window, ideal, "stagnation.referencePoint=1,0")).getMessage()),
+                () -> assertEquals("stagnation.minImprovement must not be negative, got '-0.1'",
+                        rejection(file("nsgaii", window, ideal, reference, "stagnation.minImprovement=-0.1"))
+                                .getMessage()),
+                () -> assertEquals("stagnation.minImprovement must be a number, got 'NaN'",
+                        rejection(file("nsgaii", window, ideal, reference, "stagnation.minImprovement=NaN"))
+                                .getMessage()),
+                () -> assertTrue(rejection(file("nsgaii", window, ideal, reference, "stagnation.window=10"))
+                        .getMessage().contains("lineage, stagnation.evaluations, stagnation.idealPoint, "
+                                + "stagnation.referencePoint, stagnation.minImprovement"),
+                        "with stagnation.evaluations, the other keys are valid"));
+    }
+
+    @Test
+    void aStagnationConfigCreatesTheCriterionAndChangesItsSettings() {
+        List<Double> ideal = new ArrayList<>(List.of(0.0, 0.0));
+        var settings = new StagnationConfig(10, ideal, List.of(2.0, 4.0), 0.5);
+        ideal.set(0, -5.0);
+        HypervolumeStagnation criterion = settings.create();
+        new StagnationConfig(20, List.of(-1.0, -1.0), List.of(1.0, 1.0), 0.0).applyTo(criterion);
+
+        assertAll(
+                () -> assertEquals(List.of(0.0, 0.0), settings.idealPoint(), "a copy of the list given"),
+                () -> assertThrows(UnsupportedOperationException.class, () -> settings.referencePoint().set(0, 5.0)),
+                () -> assertEquals(20, criterion.evaluations()),
+                () -> assertEquals(0.0, criterion.minImprovement()),
+                () -> assertEquals("ideal point [-1.0, -1.0], reference point [1.0, 1.0]", criterion.box().toString()),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> new StagnationConfig(0, List.of(0.0), List.of(1.0), 0.0).create(), "no window"));
     }
 
     // ── Missing and wrong values ──────────────────────────────────────────────
@@ -577,7 +678,8 @@ class AlgorithmConfigTest {
 
         assertEquals("unknown keys for nsgaii with these operators: crossover.probabilty. Valid keys: algorithm, "
                 + "maxEvaluations, populationSize, crossover, crossover.probability, crossover.distributionIndex, "
-                + "mutation, mutation.probability, mutation.distributionIndex, tracesFolder, lineage",
+                + "mutation, mutation.probability, mutation.distributionIndex, tracesFolder, lineage, "
+                + "stagnation.evaluations",
                 exception.getMessage(), "the unknown key, then every valid key in reading order");
     }
 
@@ -848,6 +950,20 @@ class AlgorithmConfigTest {
     }
 
     @Test
+    void theStagnationPointsNeedOneValuePerObjectiveOfTheProblem() {
+        String text = "algorithm=nsgaii\nmaxEvaluations=100\nstagnation.evaluations=10\nstagnation.idealPoint=0,0\n"
+                + "stagnation.referencePoint=1,1\n";
+        var exception = assertThrows(InvalidConfigurationException.class,
+                () -> AlgorithmConfig.parseText(text, new DTLZ2()));
+
+        assertAll(
+                () -> assertEquals("stagnation.idealPoint and stagnation.referencePoint need one value per objective: "
+                        + "the problem has 3 objectives, the points 2 values", exception.getMessage()),
+                () -> assertNotNull(AlgorithmConfig.parseText(text, new ZDT1()).stagnation(),
+                        "two values for two objectives"));
+    }
+
+    @Test
     void parsingATextForAProblemChecksTheSmsemoaPointsToo() {
         String text = "algorithm=smsemoa\nmaxEvaluations=100\nidealPoint=0,0\nreferencePoint=1,1\n";
 
@@ -1038,7 +1154,33 @@ class AlgorithmConfigTest {
                 () -> assertEquals(List.of(), AlgorithmConfig.fixedDuringRun(with, with), "the same log goes on"));
     }
 
+    @Test
+    void settingOrRemovingTheStagnationCriterionIsForbiddenButItsSettingsCanChange() {
+        AlgorithmConfig without = parse(file("nsgaii"));
+        AlgorithmConfig with = parse(file("nsgaii", "stagnation.evaluations=3000", "stagnation.idealPoint=0,0",
+                "stagnation.referencePoint=1,1"));
+        AlgorithmConfig changed = parse(file("nsgaii", "stagnation.evaluations=500", "stagnation.idealPoint=-1,0",
+                "stagnation.referencePoint=2,2", "stagnation.minImprovement=0.01"));
+
+        assertAll(
+                () -> assertEquals(List.of("stagnation.evaluations cannot be set or removed during a run (none to 3000)"),
+                        AlgorithmConfig.fixedDuringRun(without, with)),
+                () -> assertEquals(List.of("stagnation.evaluations cannot be set or removed during a run (3000 to none)"),
+                        AlgorithmConfig.fixedDuringRun(with, without)),
+                () -> assertEquals(List.of(), AlgorithmConfig.fixedDuringRun(with, changed),
+                        "the window, the box and the minimum improvement can change"));
+    }
+
     // ── Descriptions ──────────────────────────────────────────────────────────
+
+    @Test
+    void aDescriptionEndsWithTheStagnationCriterion() {
+        String description = parse(file("moead", "stagnation.evaluations=3000", "stagnation.idealPoint=0, -1.50",
+                "stagnation.referencePoint=1,2", "stagnation.minImprovement=0.001")).describe();
+
+        assertTrue(description.endsWith(", no traces, stagnation after 3000 evaluations without a hypervolume gain "
+                + "over 0.001 (ideal point [0, -1.5], reference point [1, 2])"), description);
+    }
 
     @Test
     void anNsgaiiDescriptionListsTheOperators() {
@@ -1237,7 +1379,8 @@ class AlgorithmConfigTest {
                 + "ints.mutation, ints.mutation.probability, ints.mutation.distributionIndex, reals.crossover, "
                 + "reals.crossover.probability, reals.crossover.distributionIndex, reals.mutation, "
                 + "reals.mutation.probability, reals.mutation.distributionIndex, bits.crossover, bits.crossover.probability, "
-                + "bits.mutation, bits.mutation.probability, tracesFolder, lineage", exception.getMessage(),
+                + "bits.mutation, bits.mutation.probability, tracesFolder, lineage, stagnation.evaluations",
+                exception.getMessage(),
                 "a file serves flat problems or one composite layout: the valid keys follow the segments");
     }
 

@@ -328,7 +328,10 @@ jdisrest/
   (`es.unex.jdisrest.distributed.ResultLog`). With `lineage = true`, NSGA-II
   and SMS-EMOA runs also write `lineage.csv.gz` there: the parents of every
   solution, what the crossover and the mutation did to it, and whether it
-  entered the population (`es.unex.jdisrest.distributed.Lineage`).
+  entered the population (`es.unex.jdisrest.distributed.Lineage`). With
+  `stagnation.evaluations`, a run of any of the four algorithms also ends
+  once the hypervolume of the front of its results stops growing
+  (`es.unex.jdisrest.distributed.HypervolumeStagnation`).
 
 Every master also answers `POST /api/v1/stop`, which ends the run as if
 its stopping criterion had been met so that `run()` returns the current

@@ -1,5 +1,7 @@
 package es.unex.jdisrest.config;
 
+import es.unex.jdisrest.distributed.HypervolumeStagnation;
+import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.HypervolumeSelection;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEADWeights;
@@ -29,6 +31,10 @@ import java.util.stream.Collectors;
  * populationSize = 100              # all but PAES, which uses archiveSize (default 100 for all)
  * tracesFolder = traces             # optional: no traces when missing
  * lineage = false                   # NSGA-II and SMS-EMOA only: a lineage log (see Lineage)
+ * stagnation.evaluations = 3000     # optional: the run also ends when the hypervolume of the
+ * stagnation.idealPoint = 0, 0      # front of its results has not grown in so many evaluations,
+ * stagnation.referencePoint = 1, 1  # measured in this box (see HypervolumeStagnation)
+ * stagnation.minImprovement = 0     # the growth that an improvement exceeds
  *
  * crossover = sbx                   # all but PAES; see CrossoverType
  * crossover.probability = 0.9
@@ -91,7 +97,9 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li>Only {@code algorithm} and {@code maxEvaluations} are required, and for SMS-EMOA
  *       {@code idealPoint} and {@code referencePoint}, numbers separated by commas whose box
- *       measures the hypervolume contributions. The others default to the values above: in every
+ *       measures the hypervolume contributions; {@code stagnation.evaluations} requires
+ *       {@code stagnation.idealPoint} and {@code stagnation.referencePoint}, and the other
+ *       {@code stagnation.*} keys require it. The others default to the values above: in every
  *       segment, a crossover with probability 0.9 and a mutation with probability 1/n, SBX and
  *       polynomial mutation with distribution index 20 for real and integer variables,
  *       single-point crossover and bit-flip mutation for binary ones. With a population smaller
@@ -169,6 +177,14 @@ public sealed interface AlgorithmConfig {
     default boolean lineage() {
         return false;
     }
+
+    /**
+     * The stagnation criterion of the run, which also ends it once the hypervolume of the front of
+     * its results stops growing ({@code stagnation.*} keys).
+     *
+     * @return the criterion, or {@code null} for none
+     */
+    StagnationConfig stagnation();
 
     /**
      * The operators of each segment of the solutions: the crossover (none for PAES) and the
@@ -377,8 +393,9 @@ public sealed interface AlgorithmConfig {
      * The settings that {@code next} changes but that are fixed while a run goes on: the
      * algorithm, the population or archive size (which shape the population, the archive and the
      * trace cadence), the MOEA/D weight vectors and neighborhood size (which shape the
-     * subproblems and their neighborhoods), the traces folder and whether the run keeps a lineage
-     * log. Everything else can change, the SMS-EMOA ideal and reference points included.
+     * subproblems and their neighborhoods), the traces folder, whether the run keeps a lineage log
+     * and whether it has a stagnation criterion. Everything else can change, the SMS-EMOA ideal and
+     * reference points and the settings of the stagnation criterion included.
      * Two spellings of the same traces folder, such as {@code traces}, {@code ./traces} and
      * {@code traces/}, are the same folder.
      *
@@ -422,7 +439,15 @@ public sealed interface AlgorithmConfig {
         if (current.lineage() != next.lineage()) {
             problems.add("lineage cannot change during a run (" + current.lineage() + " to " + next.lineage() + ")");
         }
+        if ((current.stagnation() == null) != (next.stagnation() == null)) {
+            problems.add("stagnation.evaluations cannot be set or removed during a run (" + window(current) + " to "
+                    + window(next) + ")");
+        }
         return problems;
+    }
+
+    private static String window(AlgorithmConfig config) {
+        return config.stagnation() == null ? "none" : Integer.toString(config.stagnation().evaluations());
     }
 
     private static boolean sameFolder(String first, String second) {
@@ -448,6 +473,10 @@ public sealed interface AlgorithmConfig {
         return lineage ? ", lineage log" : "";
     }
 
+    private static String stagnation(StagnationConfig stagnation) {
+        return stagnation == null ? "" : ", " + stagnation.describe();
+    }
+
     // ── Records ───────────────────────────────────────────────────────────────
 
     /**
@@ -458,12 +487,14 @@ public sealed interface AlgorithmConfig {
      * @param variation      the crossover and the mutation of each segment
      * @param tracesFolder   folder for the trace files, or {@code null} for none
      * @param lineage        whether the run keeps a lineage log in {@code tracesFolder}
+     * @param stagnation     the stagnation criterion, or {@code null} for none
      */
     record NSGAIIConfig(int maxEvaluations, int populationSize, Variation variation, String tracesFolder,
-            boolean lineage) implements AlgorithmConfig {
+            boolean lineage, StagnationConfig stagnation) implements AlgorithmConfig {
 
         /**
-         * The settings of a run without a lineage log, with the components of 1.3.
+         * The settings of a run without a lineage log or a stagnation criterion, with the
+         * components of 1.3.
          *
          * @param maxEvaluations evaluations after which the run stops
          * @param populationSize number of solutions of the population
@@ -471,7 +502,7 @@ public sealed interface AlgorithmConfig {
          * @param tracesFolder   folder for the trace files, or {@code null} for none
          */
         public NSGAIIConfig(int maxEvaluations, int populationSize, Variation variation, String tracesFolder) {
-            this(maxEvaluations, populationSize, variation, tracesFolder, false);
+            this(maxEvaluations, populationSize, variation, tracesFolder, false, null);
         }
 
         /**
@@ -517,7 +548,8 @@ public sealed interface AlgorithmConfig {
         @Override
         public String describe() {
             return "NSGA-II, " + maxEvaluations + " evaluations, population " + populationSize
-                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage);
+                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage)
+                    + AlgorithmConfig.stagnation(stagnation);
         }
     }
 
@@ -533,10 +565,29 @@ public sealed interface AlgorithmConfig {
      *                                    of the current solution (0 for the classic rule)
      * @param resultSource                the archive the run returns
      * @param tracesFolder                folder for the trace files, or {@code null} for none
+     * @param stagnation                  the stagnation criterion, or {@code null} for none
      */
     record PAESConfig(int maxEvaluations, int archiveSize, Variation variation,
             double archiveSelectionProbability, PAES.ResultSource resultSource,
-            String tracesFolder) implements AlgorithmConfig {
+            String tracesFolder, StagnationConfig stagnation) implements AlgorithmConfig {
+
+        /**
+         * The settings of a run without a stagnation criterion, with the components of 1.3.
+         *
+         * @param maxEvaluations              evaluations after which the run stops
+         * @param archiveSize                 maximum number of solutions of the PAES archive
+         * @param variation                   the mutation of each segment, the only variation of
+         *                                    PAES (the segments have no crossover)
+         * @param archiveSelectionProbability probability of mutating a random archive member
+         *                                    instead of the current solution (0 for the classic
+         *                                    rule)
+         * @param resultSource                the archive the run returns
+         * @param tracesFolder                folder for the trace files, or {@code null} for none
+         */
+        public PAESConfig(int maxEvaluations, int archiveSize, Variation variation, double archiveSelectionProbability,
+                PAES.ResultSource resultSource, String tracesFolder) {
+            this(maxEvaluations, archiveSize, variation, archiveSelectionProbability, resultSource, tracesFolder, null);
+        }
 
         /**
          * The settings of a real-coded problem that is not composite, with the components of 1.2.
@@ -576,7 +627,7 @@ public sealed interface AlgorithmConfig {
                     + ", " + variation.describe()
                     + ", archive selection probability " + OperatorConfig.format(archiveSelectionProbability)
                     + ", result " + (resultSource == PAES.ResultSource.PAES_ARCHIVE ? "paes" : "external")
-                    + traces(tracesFolder);
+                    + traces(tracesFolder) + AlgorithmConfig.stagnation(stagnation);
         }
     }
 
@@ -600,11 +651,38 @@ public sealed interface AlgorithmConfig {
      *                                         with the ideal and nadir points
      * @param variation                        the crossover and the mutation of each segment
      * @param tracesFolder                     folder for the trace files, or {@code null} for none
+     * @param stagnation                       the stagnation criterion, or {@code null} for none
      */
     record MOEADConfig(int maxEvaluations, int populationSize, MOEADWeights.Method weights, int neighborSize,
             double neighborhoodSelectionProbability, int maximumNumberOfReplacedSolutions,
             MOEAD.AggregationFunction aggregation, boolean normalizeObjectives, Variation variation,
-            String tracesFolder) implements AlgorithmConfig {
+            String tracesFolder, StagnationConfig stagnation) implements AlgorithmConfig {
+
+        /**
+         * The settings of a run without a stagnation criterion, with the components of 1.3.
+         *
+         * @param maxEvaluations                   evaluations after which the run stops
+         * @param populationSize                   number of subproblems, one solution each
+         * @param weights                          how the weight vectors are generated
+         * @param neighborSize                     subproblems of each neighborhood
+         * @param neighborhoodSelectionProbability probability of taking the parents from the
+         *                                         neighborhood instead of the whole population
+         * @param maximumNumberOfReplacedSolutions solutions of the neighborhood that one offspring
+         *                                         can replace at most
+         * @param aggregation                      how a subproblem compares solutions
+         * @param normalizeObjectives              whether the aggregation normalizes the
+         *                                         objectives with the ideal and nadir points
+         * @param variation                        the crossover and the mutation of each segment
+         * @param tracesFolder                     folder for the trace files, or {@code null} for
+         *                                         none
+         */
+        public MOEADConfig(int maxEvaluations, int populationSize, MOEADWeights.Method weights, int neighborSize,
+                double neighborhoodSelectionProbability, int maximumNumberOfReplacedSolutions,
+                MOEAD.AggregationFunction aggregation, boolean normalizeObjectives, Variation variation,
+                String tracesFolder) {
+            this(maxEvaluations, populationSize, weights, neighborSize, neighborhoodSelectionProbability,
+                    maximumNumberOfReplacedSolutions, aggregation, normalizeObjectives, variation, tracesFolder, null);
+        }
 
         /**
          * The settings of a real-coded problem that is not composite, with the components of 1.2.
@@ -669,7 +747,7 @@ public sealed interface AlgorithmConfig {
                     + maximumNumberOfReplacedSolutions + " replaced), aggregation "
                     + aggregation.name().toLowerCase(Locale.ROOT)
                     + (normalizeObjectives ? " of normalized objectives" : "")
-                    + ", " + variation.describe() + traces(tracesFolder);
+                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.stagnation(stagnation);
         }
 
         /** The value of the {@code weights} key for a method. */
@@ -691,9 +769,11 @@ public sealed interface AlgorithmConfig {
      * @param variation      the crossover and the mutation of each segment
      * @param tracesFolder   folder for the trace files, or {@code null} for none
      * @param lineage        whether the run keeps a lineage log in {@code tracesFolder}
+     * @param stagnation     the stagnation criterion, or {@code null} for none
      */
     record SMSEMOAConfig(int maxEvaluations, int populationSize, List<Double> idealPoint, List<Double> referencePoint,
-            Variation variation, String tracesFolder, boolean lineage) implements AlgorithmConfig {
+            Variation variation, String tracesFolder, boolean lineage, StagnationConfig stagnation)
+            implements AlgorithmConfig {
 
         /** Copies the points into lists that cannot change. */
         public SMSEMOAConfig {
@@ -705,13 +785,68 @@ public sealed interface AlgorithmConfig {
         public String describe() {
             return "SMS-EMOA, " + maxEvaluations + " evaluations, population " + populationSize
                     + ", ideal point " + point(idealPoint) + ", reference point " + point(referencePoint)
-                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage);
+                    + ", " + variation.describe() + traces(tracesFolder) + AlgorithmConfig.lineage(lineage)
+                    + AlgorithmConfig.stagnation(stagnation);
         }
 
         /** A point with every digit of its values, as in {@code [0, 1.25]}. */
         static String point(List<Double> values) {
             return values.stream().map(value -> BigDecimal.valueOf(value).stripTrailingZeros().toPlainString())
                     .collect(Collectors.joining(", ", "[", "]"));
+        }
+    }
+
+    /**
+     * A stopping criterion besides the budget: the run also ends once the hypervolume of the front
+     * of its results has not grown by more than {@code minImprovement} in {@code evaluations}
+     * evaluations, measured in the box of the ideal and the reference point, which have one value
+     * per objective of the problem (see {@link HypervolumeStagnation}).
+     *
+     * @param evaluations    results without an improvement after which the run ends, at least 1
+     * @param idealPoint     the best value of each objective, the origin of the box; copied
+     * @param referencePoint the worst value of each objective that still counts, greater than the
+     *                       ideal point in every objective; copied
+     * @param minImprovement the growth of the normalized hypervolume that an improvement exceeds,
+     *                       at least 0
+     */
+    record StagnationConfig(int evaluations, List<Double> idealPoint, List<Double> referencePoint,
+            double minImprovement) {
+
+        /** Copies the points into lists that cannot change. */
+        public StagnationConfig {
+            idealPoint = List.copyOf(idealPoint);
+            referencePoint = List.copyOf(referencePoint);
+        }
+
+        /**
+         * A criterion with these settings and an empty front, for
+         * {@link SteadyStateEvolutionaryAlgorithm#setStagnation}.
+         *
+         * @return the criterion
+         * @throws IllegalArgumentException if a setting is out of its range
+         */
+        public HypervolumeStagnation create() {
+            return new HypervolumeStagnation(evaluations, AlgorithmConfigParser.values(idealPoint),
+                    AlgorithmConfigParser.values(referencePoint), minImprovement);
+        }
+
+        /**
+         * Gives these settings to a running criterion, whose count starts again from the
+         * hypervolume of its front in the new box ({@link HypervolumeStagnation#reconfigure}).
+         *
+         * @param criterion the criterion of the run
+         * @throws IllegalArgumentException if a setting is out of its range; nothing changes then
+         */
+        public void applyTo(HypervolumeStagnation criterion) {
+            criterion.reconfigure(evaluations, AlgorithmConfigParser.values(idealPoint),
+                    AlgorithmConfigParser.values(referencePoint), minImprovement);
+        }
+
+        /** The settings as {@link AlgorithmConfig#describe()} gives them. */
+        String describe() {
+            return "stagnation after " + evaluations + " evaluations without a hypervolume gain over "
+                    + OperatorConfig.format(minImprovement) + " (ideal point " + SMSEMOAConfig.point(idealPoint)
+                    + ", reference point " + SMSEMOAConfig.point(referencePoint) + ")";
         }
     }
 }

@@ -4,9 +4,11 @@ import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.StagnationConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.SolutionLayout.UnsupportedProblemException;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
+import es.unex.jdisrest.distributed.HypervolumeStagnation;
 import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
@@ -506,10 +508,13 @@ public final class ConfiguredMaster {
      * and mutation are those of the configuration's {@link Variation}: the operators of the single
      * segment of a problem that is not composite, or composite operators of those of each segment.
      * The stopping criterion is a {@link TerminationByEvaluations} of {@code maxEvaluations}, which
-     * an {@link AlgorithmReconfiguration} can replace. The logs of a run are not opened here: a
-     * program that wants the lineage log of a configuration with {@code lineage = true} opens it
-     * with {@link Lineage#open} and gives it to {@link SteadyStateEvolutionaryAlgorithm#setLineage}
-     * before the run, as {@link #run} does, and closes it afterwards.
+     * an {@link AlgorithmReconfiguration} can replace; with the {@code stagnation.*} keys the
+     * algorithm also gets a {@link HypervolumeStagnation}
+     * ({@link SteadyStateEvolutionaryAlgorithm#setStagnation}). The logs of a run are not opened
+     * here: a program that wants the lineage log of a configuration with {@code lineage = true}
+     * opens it with {@link Lineage#open} and gives it to
+     * {@link SteadyStateEvolutionaryAlgorithm#setLineage} before the run, as {@link #run} does,
+     * and closes it afterwards.
      *
      * <p>The configuration must have been read for the layout of the problem's solutions, which is
      * checked first, so that the operators fit them: a {@link DoubleProblem} is checked as by the
@@ -517,7 +522,8 @@ public final class ConfiguredMaster {
      * ({@link SolutionLayout#of}). A configuration read by
      * {@link AlgorithmConfig#load(Path, List, Problem)} for the same problem then builds without
      * errors: its operators have been built once already, and the MOEA/D lattice size and the
-     * SMS-EMOA points checked against the objectives.
+     * points of SMS-EMOA and of the stagnation criterion checked against the objectives. The
+     * points of the stagnation criterion are checked again before anything is built.
      *
      * @param host    the host the master advertises to the workers
      * @param port    the port of the REST server
@@ -527,8 +533,9 @@ public final class ConfiguredMaster {
      * @return the algorithm, ready to run
      * @throws IllegalArgumentException if the configuration was read for another layout (another
      *                                  encoding or size of a segment, or a composite where the
-     *                                  solutions are not), or the problem's solutions cannot be
-     *                                  configured; nothing is built then
+     *                                  solutions are not), the problem's solutions cannot be
+     *                                  configured, or the points of the stagnation criterion do
+     *                                  not fit its objectives; nothing is built then
      * @throws RuntimeException         if the algorithm cannot be built otherwise; MOEA/D, PAES
      *                                  and SMS-EMOA check their arguments before the server starts
      */
@@ -544,7 +551,8 @@ public final class ConfiguredMaster {
         var termination = new TerminationByEvaluations(config.maxEvaluations());
         String traces = config.tracesFolder();
         Variation variation = config.variation();
-        return switch (config) {
+        HypervolumeStagnation stagnation = stagnation(config, problem);
+        SteadyStateEvolutionaryAlgorithm<S> algorithm = switch (config) {
             case NSGAIIConfig nsgaii -> new NSGAII<>(host, port, problem, nsgaii.populationSize(),
                     variation.createCrossover(), variation.createMutation(), termination, traces);
             case PAESConfig paes -> new PAES<>(host, port, problem,
@@ -561,6 +569,31 @@ public final class ConfiguredMaster {
                     AlgorithmConfigParser.values(smsemoa.idealPoint()),
                     AlgorithmConfigParser.values(smsemoa.referencePoint()), traces);
         };
+        if (stagnation != null) {
+            algorithm.setStagnation(stagnation);
+        }
+        return algorithm;
+    }
+
+    /**
+     * The stagnation criterion of a configuration, built before the algorithm, whose REST server
+     * a wrong criterion would otherwise leave running.
+     *
+     * @return the criterion, or {@code null} if the configuration has none
+     * @throws IllegalArgumentException if its points have another number of values than the
+     *                                  problem has objectives
+     */
+    private static HypervolumeStagnation stagnation(AlgorithmConfig config, Problem<?> problem) {
+        StagnationConfig settings = config.stagnation();
+        if (settings == null) {
+            return null;
+        }
+        if (settings.idealPoint().size() != problem.numberOfObjectives()) {
+            throw new IllegalArgumentException("stagnation.idealPoint and stagnation.referencePoint need one value per "
+                    + "objective: the problem has " + problem.numberOfObjectives() + " objectives, the points "
+                    + settings.idealPoint().size() + " values");
+        }
+        return settings.create();
     }
 
     // ── Command line ──────────────────────────────────────────────────────────

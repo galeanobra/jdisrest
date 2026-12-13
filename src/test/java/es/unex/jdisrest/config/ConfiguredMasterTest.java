@@ -2,6 +2,7 @@ package es.unex.jdisrest.config;
 
 import es.unex.jdisrest.config.ConfiguredMaster.Launch;
 import es.unex.jdisrest.config.TestProblems.FromFactory;
+import es.unex.jdisrest.distributed.SteadyStateMaster;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,7 +49,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * failures that must happen before the server starts, and the problem class of {@code main}; for
  * problems of every encoding, the examples of each, the second line of {@code --check}, the
  * problems whose solutions cannot be configured, the solutions and random numbers the launcher
- * takes, and the layout {@link ConfiguredMaster#createAlgorithm} checks.
+ * takes, and what {@link ConfiguredMaster#createAlgorithm} checks before it builds anything: the
+ * layout and the points of the stagnation criterion.
  */
 class ConfiguredMasterTest {
 
@@ -634,7 +636,7 @@ class ConfiguredMasterTest {
                 () -> assertEquals(2, problem.created.get(), "and one for the run, which fails before the master starts"));
     }
 
-    // ── The layout createAlgorithm checks ─────────────────────────────────────
+    // ── What createAlgorithm checks ───────────────────────────────────────────
 
     @Test
     void createAlgorithmRefusesAConfigurationReadForAnotherLayoutBeforeBuildingAnything() {
@@ -664,5 +666,20 @@ class ConfiguredMasterTest {
                         + "variables), binary (8 bits)", assertThrows(IllegalArgumentException.class,
                         () -> ConfiguredMaster.createAlgorithm("localhost", 0, mixed(), composite)).getMessage(),
                         "a composite of other segments"));
+    }
+
+    @Test
+    void createAlgorithmRefusesStagnationPointsThatDoNotFitTheObjectivesBeforeBuildingAnything() {
+        // Read for 30 real variables without a problem, so that the objectives were not checked.
+        AlgorithmConfig config = AlgorithmConfigTest.parse("algorithm=nsgaii", "maxEvaluations=100",
+                "stagnation.evaluations=10", "stagnation.idealPoint=0,0,0", "stagnation.referencePoint=1,1,1");
+
+        var exception = assertThrows(IllegalArgumentException.class,
+                () -> ConfiguredMaster.createAlgorithm("localhost", 0, new ZDT1(), config));
+
+        assertAll(
+                () -> assertEquals("stagnation.idealPoint and stagnation.referencePoint need one value per objective: "
+                        + "the problem has 2 objectives, the points 3 values", exception.getMessage()),
+                () -> assertNull(SteadyStateMaster.getInstance(), "no master was built"));
     }
 }

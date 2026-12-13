@@ -4,6 +4,7 @@ import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.TestProblems.FromFactory;
 import es.unex.jdisrest.config.TestProblems.Named;
+import es.unex.jdisrest.distributed.HypervolumeStagnation;
 import es.unex.jdisrest.distributed.ServerlessAlgorithm;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import es.unex.jdisrest.operator.IntegerBLXCrossover;
@@ -46,8 +47,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * Changes applied to a running algorithm: the operators of each segment of a composite, installed
  * from the keys with their prefixes and working on its solutions; flat integer and binary changes;
  * a text that the layout of the run rejects, which changes nothing; configurations of another
- * layout or algorithm, refused when the handler is created; and the solutions the constructors
- * create and the random numbers they draw.
+ * layout or algorithm, refused when the handler is created; new settings of the stagnation
+ * criterion; and the solutions the constructors create and the random numbers they draw.
  *
  * <p>The algorithms have no REST server ({@link ServerlessAlgorithm}). An NSGA-II configuration
  * drives any algorithm whose variation is a crossover and a mutation, so these tests use NSGA-II
@@ -96,6 +97,14 @@ class AlgorithmReconfigurationTest {
 
     static List<Class<?>> classes(List<?> operators) {
         return operators.stream().<Class<?>>map(Object::getClass).toList();
+    }
+
+    /** A solution of ZDT1 with these objectives. */
+    static DoubleSolution result(ZDT1 problem, double first, double second) {
+        DoubleSolution solution = problem.createSolution();
+        solution.objectives()[0] = first;
+        solution.objectives()[1] = second;
+        return solution;
     }
 
     // ── Changes ───────────────────────────────────────────────────────────────
@@ -301,6 +310,86 @@ class AlgorithmReconfigurationTest {
                 () -> assertEquals(reason, assertThrows(IllegalArgumentException.class,
                         () -> new AlgorithmReconfiguration(algorithm, initial, anyProblem, history)).getMessage(),
                         "the generic constructor, given a DoubleProblem"));
+    }
+
+    // ── The stagnation criterion ──────────────────────────────────────────────
+
+    private static final String STAGNATION = "stagnation.evaluations=3\nstagnation.idealPoint=0,0\n"
+            + "stagnation.referencePoint=1,1\n";
+
+    /**
+     * A ZDT1 run that started from {@link #START} with {@link #STAGNATION}, whose criterion has
+     * recorded a result on (0.5, 0.5) and another one that adds nothing.
+     */
+    AlgorithmReconfiguration stagnating(ZDT1 problem, ServerlessAlgorithm<DoubleSolution> algorithm,
+            HypervolumeStagnation criterion) throws IOException {
+        algorithm.setStagnation(criterion);
+        criterion.record(result(problem, 0.5, 0.5));
+        criterion.record(result(problem, 0.6, 0.6));
+        AlgorithmConfig initial = AlgorithmConfig.parseText(START + STAGNATION, problem);
+        return new AlgorithmReconfiguration(algorithm, initial, problem, history(initial, START + STAGNATION));
+    }
+
+    @Test
+    void newStagnationSettingsMeasureTheFrontInTheNewBoxAndStartTheCountAgain() throws IOException {
+        ZDT1 problem = new ZDT1();
+        ServerlessAlgorithm<DoubleSolution> algorithm = algorithm(problem, START);
+        var criterion = new HypervolumeStagnation(3, new double[] {0, 0}, new double[] {1, 1}, 0.0);
+        AlgorithmReconfiguration handler = stagnating(problem, algorithm, criterion);
+
+        String applied = handler.apply(NEXT + "stagnation.evaluations=5\nstagnation.idealPoint=0,0\n"
+                + "stagnation.referencePoint=2,2\nstagnation.minImprovement=0.1\n");
+
+        assertAll(
+                () -> assertTrue(applied.endsWith(", stagnation after 5 evaluations without a hypervolume gain over 0.1 "
+                        + "(ideal point [0, 0], reference point [2, 2])"), applied),
+                () -> assertSame(criterion, algorithm.getStagnation(), "the same criterion, with its front"),
+                () -> assertEquals(5, criterion.evaluations()),
+                () -> assertEquals(0.1, criterion.minImprovement()),
+                () -> assertEquals(0.5625, criterion.hypervolume(), 1e-12, "(0.5, 0.5) in the box up to (2, 2)"),
+                () -> assertEquals(0, criterion.withoutImprovement(), "the count starts again"));
+    }
+
+    @Test
+    void theSameStagnationSettingsLeaveTheCountAsItIs() throws IOException {
+        ZDT1 problem = new ZDT1();
+        ServerlessAlgorithm<DoubleSolution> algorithm = algorithm(problem, START);
+        var criterion = new HypervolumeStagnation(3, new double[] {0, 0}, new double[] {1, 1}, 0.0);
+        AlgorithmReconfiguration handler = stagnating(problem, algorithm, criterion);
+
+        handler.apply(NEXT + STAGNATION + "mutation.probability=3/n\n");
+
+        assertAll(
+                () -> assertEquals(1, criterion.withoutImprovement(), "a change of the operators goes on counting"),
+                () -> assertEquals(0.25, criterion.hypervolume(), 1e-12));
+    }
+
+    @Test
+    void settingTheStagnationCriterionDuringTheRunIsRefused() throws IOException {
+        ZDT1 problem = new ZDT1();
+        ServerlessAlgorithm<DoubleSolution> algorithm = algorithm(problem, START);
+        AlgorithmReconfiguration handler = handler(algorithm, problem);
+
+        var exception = assertThrows(InvalidConfigurationException.class, () -> handler.apply(NEXT + STAGNATION));
+
+        assertAll(
+                () -> assertEquals("stagnation.evaluations cannot be set or removed during a run (none to 3)",
+                        exception.getMessage()),
+                () -> assertNull(algorithm.getStagnation()));
+    }
+
+    @Test
+    void aConfigurationThatEndsOnStagnationNeedsAnAlgorithmWithTheCriterion() throws IOException {
+        ZDT1 problem = new ZDT1();
+        ServerlessAlgorithm<DoubleSolution> algorithm = algorithm(problem, START);
+        AlgorithmConfig initial = AlgorithmConfig.parseText(START + STAGNATION, problem);
+        ConfigHistory history = history(initial, START + STAGNATION);
+
+        var exception = assertThrows(IllegalArgumentException.class,
+                () -> new AlgorithmReconfiguration(algorithm, initial, problem, history));
+
+        assertEquals("the configuration ends the run on stagnation, but the algorithm has no stagnation criterion "
+                + "(see SteadyStateEvolutionaryAlgorithm.setStagnation)", exception.getMessage());
     }
 
     // ── Solutions and random numbers ──────────────────────────────────────────

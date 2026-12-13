@@ -4,6 +4,7 @@ import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.StagnationConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
 import es.unex.jdisrest.distributed.algorithms.steadystate.HypervolumeSelection;
@@ -202,7 +203,8 @@ final class AlgorithmConfigParser {
 
     /**
      * Checks what depends on the number of objectives of the problem: the size of the MOEA/D
-     * lattice weights, and the number of values of the SMS-EMOA points.
+     * lattice weights, and the number of values of the SMS-EMOA points and of the points of the
+     * stagnation criterion.
      *
      * @throws InvalidConfigurationException if the configuration cannot run with that many objectives
      * @throws IllegalArgumentException      if {@code numberOfObjectives} is not positive
@@ -220,6 +222,12 @@ final class AlgorithmConfigParser {
         if (config instanceof SMSEMOAConfig smsemoa && smsemoa.idealPoint().size() != numberOfObjectives) {
             throw invalid("idealPoint and referencePoint need one value per objective: the problem has "
                     + numberOfObjectives + " objectives, the points " + smsemoa.idealPoint().size() + " values");
+        }
+        StagnationConfig stagnation = config.stagnation();
+        if (stagnation != null && stagnation.idealPoint().size() != numberOfObjectives) {
+            throw invalid("stagnation.idealPoint and stagnation.referencePoint need one value per objective: the "
+                    + "problem has " + numberOfObjectives + " objectives, the points " + stagnation.idealPoint().size()
+                    + " values");
         }
     }
 
@@ -469,7 +477,8 @@ final class AlgorithmConfigParser {
                     variation(false),
                     probability("archiveSelectionProbability", "0.0"),
                     resultSource(),
-                    tracesFolder());
+                    tracesFolder(),
+                    stagnation());
             case "moead" -> moead();
             case "smsemoa" -> smsemoa();
             default -> throw invalid("algorithm must be nsgaii, paes, moead or smsemoa, got '" + algorithm + "'");
@@ -483,7 +492,8 @@ final class AlgorithmConfigParser {
         int populationSize = positiveInteger("populationSize", DEFAULT_SIZE);
         Variation variation = variation(true);
         String tracesFolder = tracesFolder();
-        return new NSGAIIConfig(maxEvaluations, populationSize, variation, tracesFolder, lineage(tracesFolder));
+        boolean lineage = lineage(tracesFolder);
+        return new NSGAIIConfig(maxEvaluations, populationSize, variation, tracesFolder, lineage, stagnation());
     }
 
     private MOEADConfig moead() {
@@ -497,31 +507,62 @@ final class AlgorithmConfigParser {
         int maximumNumberOfReplacedSolutions = atMost("maximumNumberOfReplacedSolutions",
                 Math.min(DEFAULT_REPLACED_SOLUTIONS, neighborSize), "neighborSize", neighborSize);
         MOEAD.AggregationFunction aggregation = aggregation();
+        boolean normalizeObjectives = bool("normalizeObjectives", false);
+        Variation variation = variation(true);
+        String tracesFolder = tracesFolder();
         return new MOEADConfig(maxEvaluations, populationSize, weights, neighborSize, neighborhoodSelectionProbability,
-                maximumNumberOfReplacedSolutions, aggregation, bool("normalizeObjectives", false), variation(true),
-                tracesFolder());
+                maximumNumberOfReplacedSolutions, aggregation, normalizeObjectives, variation, tracesFolder,
+                stagnation());
     }
 
     private SMSEMOAConfig smsemoa() {
         int maxEvaluations = maxEvaluations();
         int populationSize = positiveInteger("populationSize", DEFAULT_SIZE);
-        List<Double> idealPoint = point("idealPoint");
-        List<Double> referencePoint = point("referencePoint");
+        List<Double> idealPoint = point("idealPoint", "smsemoa");
+        List<Double> referencePoint = point("referencePoint", "smsemoa");
         String reason = HypervolumeSelection.check(values(idealPoint), values(referencePoint));
         if (reason != null) {
             throw invalid("idealPoint and referencePoint: " + reason);
         }
         Variation variation = variation(true);
         String tracesFolder = tracesFolder();
+        boolean lineage = lineage(tracesFolder);
         return new SMSEMOAConfig(maxEvaluations, populationSize, idealPoint, referencePoint, variation, tracesFolder,
-                lineage(tracesFolder));
+                lineage, stagnation());
     }
 
-    /** A required point of SMS-EMOA: plain decimal numbers separated by commas, one per objective. */
-    private List<Double> point(String key) {
+    /**
+     * The stagnation criterion of the run, or {@code null} if the file sets no
+     * {@code stagnation.evaluations}, which the other {@code stagnation.*} keys then need.
+     */
+    private StagnationConfig stagnation() {
+        String evaluations = value("stagnation.evaluations");
+        if (evaluations == null) {
+            for (String key : List.of("stagnation.idealPoint", "stagnation.referencePoint",
+                    "stagnation.minImprovement")) {
+                if (properties.getProperty(key) != null) {
+                    throw invalid(key + " needs stagnation.evaluations, the evaluations without an improvement after "
+                            + "which the run ends");
+                }
+            }
+            return null;
+        }
+        int window = positiveInteger("stagnation.evaluations", evaluations);
+        List<Double> idealPoint = point("stagnation.idealPoint", "stagnation.evaluations");
+        List<Double> referencePoint = point("stagnation.referencePoint", "stagnation.evaluations");
+        String reason = HypervolumeSelection.check(values(idealPoint), values(referencePoint));
+        if (reason != null) {
+            throw invalid("stagnation.idealPoint and stagnation.referencePoint: " + reason);
+        }
+        double minImprovement = nonNegative("stagnation.minImprovement", value("stagnation.minImprovement", "0"));
+        return new StagnationConfig(window, idealPoint, referencePoint, minImprovement);
+    }
+
+    /** A required point: plain decimal numbers separated by commas, one per objective. */
+    private List<Double> point(String key, String requiredBy) {
         String text = value(key);
         if (text == null || text.isEmpty()) {
-            throw invalid(key + " is required by smsemoa: one number per objective, separated by commas");
+            throw invalid(key + " is required by " + requiredBy + ": one number per objective, separated by commas");
         }
         List<Double> point = new ArrayList<>();
         for (String part : text.split(",", -1)) {

@@ -4,6 +4,8 @@ import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.StagnationConfig;
+import es.unex.jdisrest.distributed.HypervolumeStagnation;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.NSGAII;
@@ -38,12 +40,15 @@ import java.util.Objects;
  * size, the number of values of the SMS-EMOA points). For a composite problem it therefore needs
  * the prefixed keys of each segment, and a key without a prefix is unknown. It must describe the
  * same algorithm, with the same population or archive size, MOEA/D weights and neighborhood size,
- * traces folder and lineage log (see {@link AlgorithmConfig#fixedDuringRun}), and a
- * {@code maxEvaluations} greater than the evaluations already done. Everything else comes from
- * the new text, so a key left out takes its default value, as when the run starts. The new
- * operators of each segment and PAES, MOEA/D or SMS-EMOA settings apply from then on: to the
- * tasks created and, for the MOEA/D replacement and the box of the SMS-EMOA contributions, to the
- * results that arrive.
+ * traces folder and lineage log, with a stagnation criterion if and only if the run has one (see
+ * {@link AlgorithmConfig#fixedDuringRun}), and a {@code maxEvaluations} greater than the
+ * evaluations already done. Everything else comes from the new text, so a key left out takes its
+ * default value, as when the run starts. The new operators of each segment and PAES, MOEA/D or
+ * SMS-EMOA settings apply from then on: to the tasks created and, for the MOEA/D replacement and
+ * the box of the SMS-EMOA contributions, to the results that arrive. New settings of the
+ * stagnation criterion measure the front of the results in the new box, and its count of
+ * evaluations without an improvement starts again from there
+ * ({@link HypervolumeStagnation#reconfigure}).
  *
  * <h2>An evaluation budget</h2>
  * <p>Every change installs a {@link TerminationByEvaluations} with the new {@code maxEvaluations}
@@ -216,6 +221,7 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
         }
 
         reconfigure(next);
+        reconfigureStagnation(next);
         if (!algorithm.setTermination(new TerminationByEvaluations(next.maxEvaluations()))
                 || algorithm.isStopRequested()) {
             // A run that has ended no longer uses its operators or its termination.
@@ -311,6 +317,22 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
     }
 
     /**
+     * Gives the settings of the stagnation criterion of {@code next} to the criterion of the run,
+     * if they differ from those in use: its count of evaluations without an improvement then
+     * starts again from the hypervolume of its front in the new box.
+     */
+    private void reconfigureStagnation(AlgorithmConfig next) {
+        StagnationConfig settings = next.stagnation();
+        HypervolumeStagnation running = algorithm.getStagnation();
+        if (settings == null || running == null || settings.equals(current.stagnation())) {
+            return;
+        }
+        applying(() -> settings.applyTo(running));
+        Log.info("The run now ends after " + running.describe() + ": the hypervolume of the front is "
+                + running.hypervolume() + " in this box, and the count starts again");
+    }
+
+    /**
      * Runs a change, turning a failure into a configuration error. The parser already builds every
      * operator once, so this is a second line of defence: jMetal reports wrong values with its own
      * runtime exceptions, which would otherwise reach the client as an internal error.
@@ -328,7 +350,9 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
      * Throws unless the algorithm is one the configuration can drive: PAES, MOEA/D and SMS-EMOA
      * need their own class, whose {@code reconfigure} takes their settings; NSGA-II needs an
      * algorithm whose variation is the crossover and mutation pair of
-     * {@link SteadyStateEvolutionaryAlgorithm#setVariation}, which PAES and MOEA/D are not.
+     * {@link SteadyStateEvolutionaryAlgorithm#setVariation}, which PAES and MOEA/D are not. A
+     * configuration with a stagnation criterion needs an algorithm that has one
+     * ({@link SteadyStateEvolutionaryAlgorithm#setStagnation}), whose settings it changes.
      */
     private static void requireDrives(AlgorithmConfig config, SteadyStateEvolutionaryAlgorithm<?> algorithm) {
         boolean fits = switch (config) {
@@ -340,6 +364,10 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
         if (!fits) {
             throw new IllegalArgumentException("a " + config.getClass().getSimpleName() + " cannot drive a running "
                     + algorithm.getClass().getName());
+        }
+        if (config.stagnation() != null && algorithm.getStagnation() == null) {
+            throw new IllegalArgumentException("the configuration ends the run on stagnation, but the algorithm has no "
+                    + "stagnation criterion (see SteadyStateEvolutionaryAlgorithm.setStagnation)");
         }
     }
 }
