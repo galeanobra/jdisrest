@@ -622,7 +622,10 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      * Records or refreshes a worker's heartbeat in the registry.
      *
      * <p>If the worker is seen for the first time its entry is created and a log message
-     * is emitted. For subsequent heartbeats only {@link WorkerEntry#lastSeen} is updated.
+     * is emitted. For subsequent heartbeats {@link WorkerEntry#lastSeen} is updated, and the
+     * address follows the heartbeat ({@link WorkerEntry#heard}): a worker that starts again on
+     * another machine with the same identifier is known by its new address from its first
+     * heartbeat there, and the move is logged.
      * This method is thread-safe; the underlying {@link ConcurrentHashMap#compute} call
      * is atomic.
      *
@@ -634,24 +637,26 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      *
      * @param workerId a unique identifier string for the worker (assigned by the worker
      *                 process at startup)
-     * @param address  the worker's IP address, used for logging and diagnostics
+     * @param address  the worker's address, as the worker reports it (the IP address for a
+     *                 {@link RestWorker}, the host name for the Python worker), used for logging,
+     *                 diagnostics and the log of results ({@link ResultLog}); {@code null} or
+     *                 empty keeps the address already known
      */
     public void registerHeartbeat(String workerId, String address) {
         boolean[] created = {false};
+        String[] previous = {null};
         workerRegistry.compute(workerId, (id, entry) -> {
             if (entry == null) {
                 created[0] = true;
                 return new WorkerEntry(workerId, address);
             }
-            // Upgrade a placeholder address if the worker registered via claimNextTask first.
-            if (address != null && !address.isEmpty() && "unknown".equals(entry.address)) {
-                entry.address = address;
-            }
-            entry.lastSeen = Instant.now();
+            previous[0] = entry.heard(address);
             return entry;
         });
         if (created[0]) {
             Log.info("Worker connected: " + workerId + " (" + address + ")" + " — total workers: " + workerRegistry.size());
+        } else if (previous[0] != null) {
+            Log.info("Worker " + workerId + " now runs at " + address + " (before at " + previous[0] + ")");
         }
     }
 
@@ -1494,14 +1499,21 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
      */
     public static class WorkerEntry {
 
+        /**
+         * The address of a worker that has given none yet, such as one that asked for a task
+         * before its first heartbeat.
+         */
+        public static final String UNKNOWN_ADDRESS = "unknown";
+
         /** Unique identifier assigned by the worker process at startup. */
         public final String workerId;
 
         /**
-         * IP address of the worker, as reported in heartbeat requests.
-         * Volatile because it may be upgraded from {@code "unknown"} to the real
-         * address if the worker first appeared via {@code claimNextTask} (which has
-         * no address) and only later sent its first heartbeat.
+         * Address of the worker, as reported in its latest heartbeat that gave one: the IP
+         * address for a {@link RestWorker}, the host name for the Python worker. Volatile
+         * because heartbeats change it ({@link #heard}): from {@value #UNKNOWN_ADDRESS} if the
+         * worker first appeared via {@code claimNextTask} (which has no address), or to another
+         * address if the worker starts again elsewhere with the same identifier.
          */
         public volatile String address;
 
@@ -1526,12 +1538,12 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
 
         /**
          * Creates a worker entry with an unknown address. Equivalent to calling
-         * {@link #WorkerEntry(String, String)} with {@code "unknown"} as the address.
+         * {@link #WorkerEntry(String, String)} with {@value #UNKNOWN_ADDRESS} as the address.
          *
          * @param workerId the unique worker identifier
          */
         public WorkerEntry(String workerId) {
-            this(workerId, "unknown");
+            this(workerId, UNKNOWN_ADDRESS);
         }
 
         /**
@@ -1539,12 +1551,47 @@ public abstract class AbstractMaster<T extends ParallelTask<?>, R> {
          * {@link #lastSeen} is initialized to the current instant.
          *
          * @param workerId the unique worker identifier
-         * @param address  the worker's IP address for logging
+         * @param address  the worker's address, as its heartbeat reports it
          */
         public WorkerEntry(String workerId, String address) {
             this.workerId = workerId;
             this.address = address;
             this.lastSeen = Instant.now();
+        }
+
+        /**
+         * Notes a heartbeat: the worker is seen now and, if the heartbeat gives an address, runs
+         * there. The address follows the latest heartbeat instead of keeping the first one, so a
+         * worker that starts again on another machine with the same identifier (a job that a
+         * batch system moves to another node, for instance), maybe before the watchdog has
+         * forgotten it, is known by its new address, which the log of results
+         * ({@link ResultLog}) gives for each result.
+         *
+         * @param address the address of the heartbeat; {@code null} or empty keeps the current one
+         * @return the address it replaces, if that was a known one; {@code null} if the address
+         *         has not changed or was {@value #UNKNOWN_ADDRESS} or empty
+         */
+        public String heard(String address) {
+            String previous = null;
+            String current = this.address;
+            if (address != null && !address.isEmpty() && !address.equals(current)) {
+                if (current != null && !current.isEmpty() && !UNKNOWN_ADDRESS.equals(current)) {
+                    previous = current;
+                }
+                this.address = address;
+            }
+            lastSeen = Instant.now();
+            return previous;
+        }
+
+        /**
+         * The address of the worker, or an empty string if it has given none.
+         *
+         * @return the address of its latest heartbeat that gave one, or {@code ""}
+         */
+        public String knownAddress() {
+            String current = address;
+            return current == null || UNKNOWN_ADDRESS.equals(current) ? "" : current;
         }
     }
 }

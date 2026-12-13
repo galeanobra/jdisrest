@@ -7,6 +7,7 @@ import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.SolutionLayout.UnsupportedProblemException;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
+import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.NSGAII;
@@ -93,8 +94,10 @@ import java.util.stream.Collectors;
  *   <li>{@link MasterFacade#init} receives the same budget, and writes {@code status.json} every
  *       30 seconds.</li>
  *   <li>The traces folder, if the file names one, receives the configuration (see
- *       {@link ConfigHistory}). This happens after the algorithm is built, so that a run that
- *       fails to start leaves no record.</li>
+ *       {@link ConfigHistory}), and the log of the results the master accepts,
+ *       {@value ResultLog#FILE}, is opened there (see {@link ResultLog}). This happens after the
+ *       algorithm is built, so that a run that fails to start leaves no record; a log that
+ *       cannot be opened is reported with a warning, and the run goes on without it.</li>
  *   <li>An {@link AlgorithmReconfiguration} is registered, so {@code GET /api/v1/config}
  *       returns the configuration in use and {@code POST /api/v1/config} changes it, read for the
  *       same layout. It comes after {@code init}, which would otherwise overwrite the budget of a
@@ -110,7 +113,8 @@ import java.util.stream.Collectors;
  *       before the close got {@code 410} and stopped; those still evaluating find the master
  *       gone and stop after their failed heartbeats or requests, typically 10 to 25 s later
  *       (the bundled Python worker started from the endpoint file then sees the file deleted
- *       and ends as finished, not as having lost its master).</li>
+ *       and ends as finished, not as having lost its master). The log of results is closed
+ *       afterwards, when no result can arrive.</li>
  * </ol>
  *
  * <p>Every failure is caught and turned into status 1, and {@link #main} always ends in
@@ -324,6 +328,7 @@ public final class ConfiguredMaster {
         Log.info(title + " configuration: " + config.describe());
         // The configuration was read for the layout of this problem: build it without reading it again.
         SteadyStateEvolutionaryAlgorithm<S> algorithm = build(launch.host(), launch.port(), problem, config);
+        ResultLog results = null;
         try {
             MasterFacade.init(config.maxEvaluations(), STATUS_FILE_INTERVAL_S);
             try {
@@ -335,6 +340,7 @@ public final class ConfiguredMaster {
                 Log.warn("Could not record the configuration in the traces folder (" + e
                         + ") — running without the record");
             }
+            results = openResultLog(config.tracesFolder());
             MasterFacade.setConfigurationHandler(new AlgorithmReconfiguration(algorithm, config, config.layout(),
                     problem.numberOfObjectives(), history));
             algorithm.run();
@@ -346,6 +352,42 @@ public final class ConfiguredMaster {
                     + " solutions written to " + VARIABLES_FILE + " and " + OBJECTIVES_FILE);
         } finally {
             shutDown(algorithm);
+            closeResultLog(results);
+        }
+    }
+
+    /**
+     * Opens the log of results ({@link ResultLog}) in the traces folder and sets it on
+     * {@link MasterFacade}, so that every result the master accepts from now on has its row.
+     *
+     * @param tracesFolder the traces folder of the run, or {@code null} for none
+     * @return the log, or {@code null} without a traces folder or if it cannot be opened, which
+     *         is logged as a warning
+     */
+    private static ResultLog openResultLog(String tracesFolder) {
+        if (tracesFolder == null) {
+            return null;
+        }
+        Path file = Path.of(tracesFolder, ResultLog.FILE);
+        try {
+            ResultLog log = ResultLog.open(file);
+            MasterFacade.setResultLog(log);
+            return log;
+        } catch (IOException e) {
+            Log.warn("Could not open the log of results " + file + " (" + e + ") — running without it");
+            return null;
+        }
+    }
+
+    /**
+     * Closes the log of results, once the master has been shut down and no result can arrive.
+     *
+     * @param log the log, or {@code null} for none
+     */
+    private static void closeResultLog(ResultLog log) {
+        if (log != null) {
+            MasterFacade.setResultLog(null);
+            log.close();
         }
     }
 

@@ -3,7 +3,9 @@ package es.unex.jdisrest.config;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import es.unex.jdisrest.config.TestProblems.FromFactory;
+import es.unex.jdisrest.distributed.AbstractMaster;
 import es.unex.jdisrest.distributed.RestWorker;
+import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateMaster;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import org.junit.jupiter.api.AfterAll;
@@ -20,10 +22,12 @@ import org.uma.jmetal.util.binarySet.BinarySet;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -35,6 +39,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 import static es.unex.jdisrest.config.TestProblems.bits;
 import static es.unex.jdisrest.config.TestProblems.composite;
@@ -52,8 +58,10 @@ import static org.junit.jupiter.api.Assertions.*;
  * evaluations and the bit-flip probability of the {@code bits} segment changed, which the handler
  * of the launcher reads for the layout of the composite. The tests then check that the launcher
  * ended with status 0, that it created one solution of the problem for the layout and no other
- * besides those the run creates itself, that the run ended on the new budget, and that
- * {@code VAR.csv} and {@code FUN.csv} hold the rows of composite traces.
+ * besides those the run creates itself, that the run ended on the new budget, that
+ * {@code VAR.csv} and {@code FUN.csv} hold the rows of composite traces, and that the log of
+ * results in the traces folder has a row for every result the master accepted, with the worker,
+ * the address of its heartbeats and the evaluation time it reported.
  *
  * <p>Like the other {@code *IT} classes, it starts a master, which registers itself in the static
  * REST layer of its JVM. That layer serves one master at a time and keeps it registered after its
@@ -75,6 +83,9 @@ class ConfiguredMasterRunIT {
     private static final int POPULATION_SIZE = 4;
     private static final int BUDGET = 40;
     private static final String CONFIG = "/api/v1/config";
+    private static final String WORKER = "java-0";
+    /** The address the heartbeats of the worker give, as {@link RestWorker} reads it. */
+    private static final String WORKER_ADDRESS = localAddress();
     private static final ObjectMapper JSON = new ObjectMapper();
 
     /** The configuration file of the run, and where the master writes {@code .master-endpoint} and {@code status.json}. */
@@ -130,7 +141,8 @@ class ConfiguredMasterRunIT {
         System.setProperty("server.address", HOST);  // only this machine can reach the master
         Path file = dataPath.resolve("mixed.properties");
         Files.writeString(file, String.join("\n", "algorithm = nsgaii", "maxEvaluations = 20",
-                "populationSize = " + POPULATION_SIZE, "bits.mutation.probability = 1/n") + "\n", StandardCharsets.UTF_8);
+                "populationSize = " + POPULATION_SIZE, "bits.mutation.probability = 1/n",
+                "tracesFolder = " + traces().toString().replace('\\', '/')) + "\n", StandardCharsets.UTF_8);
         int port = freePort();
         List<String> args = List.of(HOST, Integer.toString(port), file.toString());
         PrintStream err = new PrintStream(errors, true, StandardCharsets.UTF_8);
@@ -153,7 +165,13 @@ class ConfiguredMasterRunIT {
                 .replace("bits.mutation.probability = 1/n\n", "bits.mutation.probability = 2/n\n"),
                 StandardCharsets.UTF_8)));
 
-        worker = new RestWorker<>(url, new Mixed(), "java-0");
+        // The first heartbeat of the worker may come after its first result: give its address now.
+        HttpResponse<String> heartbeat = send(HttpRequest.newBuilder(URI.create(url + "/api/v1/workers/heartbeat?workerId="
+                + WORKER + "&address=" + URLEncoder.encode(WORKER_ADDRESS, StandardCharsets.UTF_8)))
+                .POST(HttpRequest.BodyPublishers.noBody()));
+        assertEquals(200, heartbeat.statusCode(), heartbeat.body());
+
+        worker = new RestWorker<>(url, new Mixed(), WORKER);
         Thread evaluator = Thread.ofPlatform().daemon().name("worker").start(worker::run);
         launcher.join(TimeUnit.SECONDS.toMillis(TIMEOUT_S));
         assertFalse(launcher.isAlive(), "the run did not end within " + TIMEOUT_S + " s");
@@ -228,7 +246,42 @@ class ConfiguredMasterRunIT {
                 ConfiguredMaster.VARIABLES_FILE + ": " + row));
     }
 
+    @Test
+    void theLogOfResultsHasARowForEveryResultTheMasterAccepted() throws IOException {
+        List<String> lines;
+        try (InputStream input = new GZIPInputStream(Files.newInputStream(traces().resolve(ResultLog.FILE)))) {
+            lines = new String(input.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+        }
+        List<String> rows = lines.subList(1, lines.size());
+        String address = AbstractMaster.WorkerEntry.UNKNOWN_ADDRESS.equals(WORKER_ADDRESS) ? "" : WORKER_ADDRESS;
+        Pattern row = Pattern.compile("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z,\\d+,"
+                + WORKER + "," + Pattern.quote(address) + ",\\d+");
+
+        assertAll(
+                () -> assertEquals(ResultLog.HEADER, lines.getFirst()),
+                () -> assertEquals(MasterFacade.getTotalEvaluations(), rows.size(), "a row per accepted result"),
+                () -> assertTrue(rows.size() >= BUDGET, "the run used " + BUDGET + " results: " + rows.size()),
+                () -> assertEquals(rows.size(), rows.stream().map(line -> line.split(",")[1]).distinct().count(),
+                        "a task is accepted once: " + rows),
+                () -> rows.forEach(line -> assertTrue(row.matcher(line).matches(),
+                        "the time in UTC, the task, the worker, its address and its evaluation time: " + line)));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /** The traces folder of the run. */
+    private static Path traces() {
+        return dataPath.resolve("traces");
+    }
+
+    /** The address of this machine as {@link RestWorker} gives it in its heartbeats. */
+    private static String localAddress() {
+        try {
+            return InetAddress.getLocalHost().getHostAddress();
+        } catch (IOException e) {
+            return AbstractMaster.WorkerEntry.UNKNOWN_ADDRESS;
+        }
+    }
 
     /** A port that no server listens on now: the launcher takes no port 0. */
     private static int freePort() throws IOException {

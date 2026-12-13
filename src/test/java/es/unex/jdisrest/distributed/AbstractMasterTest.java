@@ -36,9 +36,10 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * The parts of {@link AbstractMaster} that need no REST server: the default failure limit, the
  * decision vector written to the log when a task is discarded, the server's default properties,
- * the advertised host and endpoint file, the log of worker registrations, and the task pipeline
- * itself (dispatch, results, failures, the watchdog, readiness and shutdown), exercised on a
- * master built without its server (constructing a real one starts Spring).
+ * the advertised host and endpoint file, the log of worker registrations, the address that follows
+ * a worker's heartbeats, and the task pipeline itself (dispatch, results, failures, the watchdog,
+ * readiness and shutdown), exercised on a master built without its server (constructing a real
+ * one starts Spring).
  */
 class AbstractMasterTest {
 
@@ -323,6 +324,72 @@ class AbstractMasterTest {
             assertEquals(workers, Collections.max(totals),
                 "a size read inside compute missed the workers registering at the same time: " + log);
         }
+    }
+
+    @Test
+    void aHeartbeatFromAnotherAddressMovesTheWorkerAndLogsTheMove() {
+        TestMaster master = new TestMaster();
+
+        String log = stderrOf(() -> {
+            master.registerHeartbeat("w1", "10.0.0.5");
+            master.registerHeartbeat("w1", "10.0.0.9");  // started again elsewhere with the same identifier
+            master.registerHeartbeat("w1", "10.0.0.9");
+            master.registerHeartbeat("w1", "");
+        });
+
+        assertAll(
+            () -> assertEquals("10.0.0.9", master.getWorkerRegistry().get("w1").address),
+            () -> assertTrue(log.contains("INFO: Worker w1 now runs at 10.0.0.9 (before at 10.0.0.5) ["), log),
+            () -> assertEquals(1, log.split("now runs at", -1).length - 1, "only a change of address is logged: " + log));
+    }
+
+    @Test
+    void theAddressOfAWorkerFollowsItsLatestHeartbeat() {
+        AbstractMaster.WorkerEntry worker = new AbstractMaster.WorkerEntry("w1", "node05");
+
+        String previous = worker.heard("node13");
+
+        assertAll(
+            () -> assertEquals("node05", previous, "the address it replaces"),
+            () -> assertEquals("node13", worker.address),
+            () -> assertEquals("node13", worker.knownAddress()));
+    }
+
+    @Test
+    void aWorkerThatAskedForATaskBeforeItsFirstHeartbeatTakesItsAddressWithoutAMove() {
+        AbstractMaster.WorkerEntry worker = new AbstractMaster.WorkerEntry("w1");
+
+        String previous = worker.heard("node13");
+
+        assertAll(
+            () -> assertNull(previous, "an unknown address is not a move"),
+            () -> assertEquals("node13", worker.address));
+    }
+
+    @Test
+    void aHeartbeatWithTheSameAddressNoneOrAnEmptyOneKeepsItAndRefreshesTheLastSight() {
+        AbstractMaster.WorkerEntry worker = new AbstractMaster.WorkerEntry("w1", "node13");
+        worker.lastSeen = Instant.EPOCH;
+
+        String same = worker.heard("node13");
+        String none = worker.heard(null);
+        String empty = worker.heard("");
+
+        assertAll(
+            () -> assertNull(same),
+            () -> assertNull(none),
+            () -> assertNull(empty),
+            () -> assertEquals("node13", worker.address),
+            () -> assertTrue(worker.lastSeen.isAfter(Instant.EPOCH), "the worker was seen"));
+    }
+
+    @Test
+    void theKnownAddressOfAWorkerWithoutOneIsEmpty() {
+        assertAll(
+            () -> assertEquals(AbstractMaster.WorkerEntry.UNKNOWN_ADDRESS, new AbstractMaster.WorkerEntry("w1").address),
+            () -> assertEquals("", new AbstractMaster.WorkerEntry("w1").knownAddress()),
+            () -> assertEquals("", new AbstractMaster.WorkerEntry("w2", "").knownAddress()),
+            () -> assertEquals("", new AbstractMaster.WorkerEntry("w3", null).knownAddress()));
     }
 
     // ── Dispatch ──────────────────────────────────────────────────────────────

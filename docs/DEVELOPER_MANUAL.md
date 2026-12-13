@@ -117,12 +117,14 @@ Tells the master the worker is still active. Also acts as the initial registrati
 ```
 POST http://<master>:<port>/api/v1/workers/heartbeat
      ?workerId=<unique-id>
-     &address=<worker-hostname>     // optional; diagnostics only
+     &address=<worker-address>      // optional; diagnostics and the log of results
 
 Response: 200 OK  (no body); 400 without workerId
 ```
 
 Send every 15 s on a separate thread. If the master hears nothing from a worker (heartbeat, task request or result) within 45 s, it declares the worker dead and requeues its task (section 7.4). Both bundled workers count a heartbeat that gets a network error or an answer other than `2xx` as failed, retry it after 5 s, and stop after 3 failures in a row (section 4).
+
+The `address` says where the worker runs, in the master's log, in `GET /api/v1/workers/status` and in the log of results (`results.csv.gz`, section 5): the Java worker sends its IP address, the Python worker its host name. It follows the latest heartbeat that gives one, so a worker that starts again on another machine with the same `workerId` (a job that a batch system moves to another node, for instance) is known by its new address from its first heartbeat there, and the master logs `Worker <workerId> now runs at <address> (before at <address>)`.
 
 The `workerId` names the worker in the master's log and in `GET /api/v1/workers/status`, and it must be **unique among the workers of a run**, one per concurrent evaluation slot. The master tracks one task in flight per id: when an id asks for a new task while its previous one is still in flight, the master takes it as a lost result and requeues that task (section 2.2). Two processes, or two threads of one process, that share an id therefore keep taking each other's tasks back, and most of their results are refused with `404`. The bundled workers generate a random id (`worker-java-` or `worker-py-` and eight hex characters) unless they are given one; an id built from a SLURM array job and task id is unique too.
 
@@ -1077,10 +1079,10 @@ The class path needs jdisrest, its dependencies and the problem's class. A run g
 1. The problem is created once, and the file is read for the layout of its solutions ("Integer, binary and composite problems" below), with the `key=value` arguments after it. A `DoubleProblem` gives its layout without creating a solution, so a seeded real-coded run draws the random numbers it drew in 1.2; any other problem creates one solution to give it.
 2. The algorithm is built with the operators of each segment and a `TerminationByEvaluations` of `maxEvaluations`; this starts the REST server and writes `.master-endpoint`. NSGA-II is `NSGAII`, PAES is `PAES` with a `CrowdingDistanceArchive` of `archiveSize` solutions and constraint-aware dominance, MOEA/D is the 15-argument `MOEAD` without a selection operator, and SMS-EMOA is the 10-argument `SMSEMOA` with the ideal and reference points of the file.
 3. `MasterFacade.init` gets the same budget and writes `status.json` every 30 s.
-4. The traces folder, if the file names one, receives the configuration and `configuration.log` (see below).
+4. The traces folder, if the file names one, receives the configuration and `configuration.log`, and the log of the results the master accepts, `results.csv.gz`, is opened there (see below).
 5. An `AlgorithmReconfiguration` is registered, so `GET /api/v1/config` returns the configuration in use and `POST /api/v1/config` changes it (section 8).
 6. The algorithm runs until its budget is spent or `POST /api/v1/stop`, and its result is written to `VAR.csv` and `FUN.csv` (in the rows of the traces, section 7.7: comma-separated, except the `VAR.csv` rows of a composite, such as `3 -7 0.25 101 00110,[1.0  2.0],[0.0]`) in the working directory; a run stopped before its first result writes them empty. The master logs `ZDT1 finished after <evaluations> evaluations: <n> solutions written to VAR.csv and FUN.csv`.
-7. The master is shut down (`shutdown()`, section 5), also when a step after the second fails: `.master-endpoint` is deleted, the REST server closes and `status.json` gets a final snapshot that reports the run as finished. Then the JVM exits. Workers that asked for a task before the close got `410` and stopped (a result they posted after the run had ended got `404` first, and was not counted); those still evaluating find the master gone and stop after their failed heartbeats or requests, typically 10 to 25 s later (section 8, `POST /api/v1/stop`). A Python worker started from the endpoint file then finds the file deleted and exits with 0, not 3 (section 4.2).
+7. The master is shut down (`shutdown()`, section 5), also when a step after the second fails: `.master-endpoint` is deleted, the REST server closes and `status.json` gets a final snapshot that reports the run as finished; the log of results is closed after it. Then the JVM exits. Workers that asked for a task before the close got `410` and stopped (a result they posted after the run had ended got `404` first, and was not counted); those still evaluating find the master gone and stop after their failed heartbeats or requests, typically 10 to 25 s later (section 8, `POST /api/v1/stop`). A Python worker started from the endpoint file then finds the file deleted and exits with 0, not 3 (section 4.2).
 
 `--check` reads the file for the problem exactly as a run does (every value, the operators, which are built once, and the MOEA/D lattice size and the number of values of the SMS-EMOA points against the problem's objectives), prints `Configuration OK for <class name>: <summary>` on the standard output and exits without starting Spring, so a script can gate the submission of a job on its exit status. For a problem whose variables are not real, or whose solutions are composite, a second line gives the segments of the solutions, each with the number of values that `k/n` counts in its operators, and the keys that choose those operators; a real-coded problem gets the single line of 1.2:
 
@@ -1205,6 +1207,16 @@ The layout comes from the problem. A `DoubleProblem` gives one real segment of i
   ```
 
 The record is written after the algorithm has been built, so a run that fails to start leaves nothing in a traces folder that later runs reuse.
+
+**The log of results.** A run with a traces folder also writes there `results.csv.gz` (`es.unex.jdisrest.distributed.ResultLog`), a gzipped CSV with a row for every result the master accepts, written when it accepts it, which tells which worker evaluated each task, where and how long it took:
+
+```
+time,task,worker,address,evaluationTimeMs
+2026-10-02T10:41:07.512Z,782391042,worker-py-01,node01,61234
+2026-10-02T10:41:09.033Z,782391043,worker-java-5f3a9c01,10.0.0.5,58817
+```
+
+The time is that of the master, in UTC to the millisecond; the address is that of the worker's latest heartbeat (section 2.1), empty if it has sent none yet; the evaluation time is what the worker reports, in milliseconds of its own clock, empty if it reports none. A result answered with `404` or `422` has no row. The file is replaced by the next run that uses the folder, and flushed every 1000 rows, so the rows of a run that dies stay readable up to then, although the file then lacks the end of a gzip stream (`zcat` prints them before it reports the unexpected end). If it cannot be opened or written, the run goes on without it, with a warning. A program that runs a master of its own keeps the same log with `MasterFacade.setResultLog(ResultLog.open(file))` after creating the master, and closes it once the run has ended.
 
 **Changes during a run.** `POST /api/v1/config` (section 8) takes a complete file, read for the layout of the run. It can change `maxEvaluations` (to a value greater than the evaluations already done), the crossover and mutation of each segment with their probabilities and parameters (a composite needs the keys with the prefixes of its segments, and a text without them gets `422` for its unknown keys), PAES's `archiveSelectionProbability` and `result`, MOEA/D's `neighborhoodSelectionProbability`, `maximumNumberOfReplacedSolutions`, `aggregation` and `normalizeObjectives`, and SMS-EMOA's `idealPoint` and `referencePoint`. It cannot change `algorithm`; `populationSize` or `archiveSize`, which shape the population, the archive and the trace cadence; MOEA/D's `weights` and `neighborSize`, which shape the subproblems and their neighbourhoods; or `tracesFolder` (`traces`, `./traces` and `traces/` count as the same folder).
 
@@ -1858,6 +1870,11 @@ What behaves differently from jdisrest 1.3.0.
 - New 10-argument constructor of `SMSEMOA`, with an ideal and a reference point, which measures the hypervolume contributions in the fixed box between them (new `HypervolumeSelection`): every objective weighs the same, and the population no longer moves the reference point. A member of the last front beyond the reference point leaves first, the farthest first. A value better than the ideal point is not clipped, and is reported once per box. The 8-argument constructor measures with PISA's hypervolume, as 1.3.0 did, and selects as it did.
 - The configuration files take `algorithm = smsemoa`, with the required `idealPoint` and `referencePoint`, and `ConfiguredMaster` runs it; `POST /api/v1/config` can move the box while the run goes on (new `SMSEMOA.reconfigure`), from the next replacement on. 1.3.0 rejected the file with `algorithm must be nsgaii, paes or moead, got 'smsemoa'`. `examples/smsemoa.properties` documents every key.
 - `AlgorithmConfig` permits a new record, `SMSEMOAConfig`, so a `switch` over its records that has no `default` needs a case for it.
+
+**Log of results** (sections 2.1 and 5)
+
+- New `ResultLog`: a gzipped CSV with a row for every result the master accepts, with the time, the task, the worker, the address of its latest heartbeat and the evaluation time the worker reports. `ConfiguredMaster` writes it as `results.csv.gz` in the traces folder of a run that has one; a program of its own sets one with the new `MasterFacade.setResultLog`. The evaluation time comes through a new overload, `MasterFacade.submitResult(taskId, workerId, evaluationTimeMs, recorder)`, which `TaskController` uses; 1.3.0 received the time and dropped it.
+- The address of a worker follows its latest heartbeat that gives one (new `WorkerEntry.heard`, `WorkerEntry.knownAddress` and `WorkerEntry.UNKNOWN_ADDRESS`), so a worker that starts again on another machine with the same `workerId` is known by its new address, in the log of results and in `GET /api/v1/workers/status`, and the master logs the move. 1.3.0 kept the first address it got.
 
 **Problems** (section 3)
 

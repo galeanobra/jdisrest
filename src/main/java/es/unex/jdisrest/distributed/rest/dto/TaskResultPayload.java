@@ -23,7 +23,8 @@ import java.util.List;
  * after the failure limit (unless another worker holds the task now).
  *
  * <p>The {@code evaluationTimeMs} field is optional and informational only:
- * the master does not use it for scheduling or selection decisions. It is a
+ * the master does not use it for scheduling or selection decisions, and notes it
+ * in the log of results, if the run keeps one ({@code distributed.ResultLog}). It is a
  * boxed {@link Long} so that a worker may omit it (a primitive would make
  * Jackson reject the body).
  *

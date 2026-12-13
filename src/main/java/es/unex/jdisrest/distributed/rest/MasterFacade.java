@@ -1,6 +1,7 @@
 package es.unex.jdisrest.distributed.rest;
 
 import es.unex.jdisrest.distributed.AbstractMaster;
+import es.unex.jdisrest.distributed.ResultLog;
 import es.unex.jdisrest.distributed.SteadyStateMaster;
 import es.unex.jdisrest.distributed.GenerationalMaster;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
@@ -51,7 +52,8 @@ import es.unex.jdisrest.util.Timings;
  * here (not inside the master classes) so that monitoring code has a single,
  * algorithm-agnostic source of truth. Once the master needs no more results, the status
  * endpoints report the results the algorithm used rather than those accepted (see
- * {@link #evaluations(long, boolean, int)}).
+ * {@link #evaluations(long, boolean, int)}). For the same reason the log of the accepted results
+ * ({@link #setResultLog}) is written here.
   * @author Jesús Galeano Brajones (Universidad de Extremadura)
  */
 public class MasterFacade {
@@ -100,6 +102,13 @@ public class MasterFacade {
      * program's thread and read by REST threads.
      */
     private static volatile ConfigurationHandler configurationHandler;
+
+    /**
+     * Where every accepted result is noted, or {@code null} for nowhere (see
+     * {@link #setResultLog}). {@code volatile} because it is set by the program's thread and
+     * read by REST threads.
+     */
+    private static volatile ResultLog resultLog;
 
     /**
      * The {@link Instant} at which {@link #init} was called, i.e. the moment
@@ -184,8 +193,9 @@ public class MasterFacade {
     /**
      * Forgets the run of a master that has been shut down, for the master that takes its place
      * in this JVM: the counters, the evaluation budget, the start time, the {@code status.json}
-     * writer (which that master's shutdown stopped) and the configuration handler, so that the
-     * program calls {@link #init} and {@link #setConfigurationHandler} again for the new run.
+     * writer (which that master's shutdown stopped), the configuration handler and the log of
+     * results, so that the program calls {@link #init}, {@link #setConfigurationHandler} and
+     * {@link #setResultLog} again for the new run.
      * Called by {@code AbstractMaster} as the new master's constructor starts, before its REST
      * server does. Programs have no reason to call it: during a run it would make the status
      * report start again and disable {@code /api/v1/config}.
@@ -196,6 +206,7 @@ public class MasterFacade {
         maxEvaluations.set(-1);
         startTime.set(null);
         configurationHandler = null;
+        resultLog = null;
         statusFileWriter = null;
         initialized.set(false);
     }
@@ -412,7 +423,10 @@ public class MasterFacade {
      * {@link es.unex.jdisrest.distributed.AbstractMaster#submitResult(long, String, Consumer)}):
      * the task is taken out of {@code inFlightTasks} first, then {@code recorder} writes the
      * result, then the task is moved to {@code completedTaskQueue}. The evaluation counter is
-     * incremented only if the result was accepted.
+     * incremented only if the result was accepted, and an accepted result is noted in the log of
+     * results, if one is set ({@link #setResultLog}), without an evaluation time.
+     * {@link TaskController} uses {@link #submitResult(long, String, Long, Consumer)}, which
+     * gives the time the worker reports.
      *
      * @param taskId   the numeric identifier of the completed task
      * @param workerId the identifier of the submitting worker; may be {@code null}
@@ -426,9 +440,48 @@ public class MasterFacade {
      */
     public static boolean submitResult(long taskId, String workerId,
                                        Consumer<? super ParallelTask<Solution<?>>> recorder) {
-        boolean accepted = requireMaster().submitResult(taskId, workerId, recorder);
-        if (accepted) totalEvaluations.incrementAndGet();
+        return submitResult(taskId, workerId, null, recorder);
+    }
+
+    /**
+     * {@link #submitResult(long, String, Consumer)} for a result whose worker says how long the
+     * evaluation took. An accepted result is noted in the log of results, if one is set
+     * ({@link #setResultLog}), with the time it was accepted, the address of the worker's latest
+     * heartbeat and that evaluation time.
+     *
+     * @param taskId           the numeric identifier of the completed task
+     * @param workerId         the identifier of the submitting worker; may be {@code null}
+     * @param evaluationTimeMs how long the worker says the evaluation took, in milliseconds, or
+     *                         {@code null} if it does not say
+     * @param recorder         writes the result into the task's solution; called at most once
+     * @return {@code true} if the result was accepted and recorded; {@code false} if the task
+     *         was not in flight, a stop has been requested or, for a
+     *         {@code SteadyStateEvolutionaryAlgorithm}, the run has ended
+     * @throws IllegalStateException if neither master instance is available
+     * @throws RuntimeException      whatever {@code recorder} throws; the task has then been
+     *                               handled as a failed evaluation
+     */
+    public static boolean submitResult(long taskId, String workerId, Long evaluationTimeMs,
+                                       Consumer<? super ParallelTask<Solution<?>>> recorder) {
+        AbstractMaster<ParallelTask<Solution<?>>, ?> master = requireMaster();
+        boolean accepted = master.submitResult(taskId, workerId, recorder);
+        if (accepted) {
+            totalEvaluations.incrementAndGet();
+            ResultLog log = resultLog;
+            if (log != null) {
+                log.accepted(Instant.now(), taskId, workerId, addressOf(master, workerId), evaluationTimeMs);
+            }
+        }
         return accepted;
+    }
+
+    /**
+     * Where a worker runs, as its latest heartbeat says, or an empty string if the master has no
+     * address of it.
+     */
+    private static String addressOf(AbstractMaster<?, ?> master, String workerId) {
+        AbstractMaster.WorkerEntry entry = workerId == null ? null : master.getWorkerRegistry().get(workerId);
+        return entry == null ? "" : entry.knownAddress();
     }
 
     /**
@@ -730,6 +783,20 @@ public class MasterFacade {
      */
     public static ConfigurationHandler configurationHandler() {
         return configurationHandler;
+    }
+
+    /**
+     * Notes every result accepted from now on ({@link #submitResult}) in {@code log}, with the
+     * worker that sent it, the address of its latest heartbeat and the evaluation time it
+     * reported (see {@link ResultLog}). The program that runs the algorithm sets it after
+     * creating the master, whose construction forgets an earlier log ({@link #reset()}), and
+     * closes it once the run has ended; {@code ConfiguredMaster} does so for a run with a traces
+     * folder. A later call replaces the log, without closing the earlier one.
+     *
+     * @param log the log, or {@code null} to note nothing
+     */
+    public static void setResultLog(ResultLog log) {
+        resultLog = log;
     }
 
     /**

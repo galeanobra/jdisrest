@@ -322,7 +322,10 @@ jdisrest/
 - `es.unex.jdisrest.config.ConfiguredMaster`: launcher that runs a master
   for a problem class of any encoding with such a file, or only validates
   the file (`--check`). A program that builds its problem itself calls
-  `ConfiguredMaster.run` from its own `main`.
+  `ConfiguredMaster.run` from its own `main`. In the traces folder it also
+  writes `results.csv.gz`, a row per result the master accepts with the
+  worker, its address and the evaluation time
+  (`es.unex.jdisrest.distributed.ResultLog`).
 
 Every master also answers `POST /api/v1/stop`, which ends the run as if
 its stopping criterion had been met so that `run()` returns the current

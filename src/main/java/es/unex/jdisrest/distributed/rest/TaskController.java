@@ -175,12 +175,14 @@ public class TaskController {
      *
      * <p>The solution object lives on the master throughout the entire evaluation
      * cycle. This method validates the payload (see {@link #rejectionReason}) and
-     * hands it to {@link MasterFacade#submitResult(long, String, java.util.function.Consumer)},
-     * which takes the task out of {@code inFlightTasks}, writes the returned
-     * objectives, constraints and — when present — repaired variables into the
-     * {@link Solution} instance (see {@link #record}) and moves the task to
-     * {@code completedTaskQueue}, unblocking the algorithm thread that is waiting
-     * in {@code waitForComputedTask()} or {@code waitForEvaluatedTasks()}. Nothing is
+     * hands it, with the evaluation time the worker reports, to
+     * {@link MasterFacade#submitResult(long, String, Long, java.util.function.Consumer)}, which
+     * notes it in the log of results if one is set ({@link MasterFacade#setResultLog}). The
+     * facade takes the task out of {@code inFlightTasks}, writes the returned objectives,
+     * constraints and — when present — repaired variables into the {@link Solution} instance
+     * (see {@link #record}) and moves the task to {@code completedTaskQueue}, unblocking the
+     * algorithm thread that is waiting in {@code waitForComputedTask()} or
+     * {@code waitForEvaluatedTasks()}. Nothing is
      * written into a solution whose task this request does not win, so two reports
      * of the same task never write into it at the same time.
      *
@@ -241,7 +243,7 @@ public class TaskController {
                 // queue. Returns false, dropping the result, if the task was not in flight (the
                 // watchdog or another report took it first), a stop has been requested or a
                 // SteadyStateEvolutionaryAlgorithm has ended its run.
-                boolean accepted = MasterFacade.submitResult(taskId, result.workerId(),
+                boolean accepted = MasterFacade.submitResult(taskId, result.workerId(), result.evaluationTimeMs(),
                     claimed -> record(claimed.getContents(), result));
                 return accepted
                     ? ResponseEntity.<TaskRejectionPayload>ok().build()
