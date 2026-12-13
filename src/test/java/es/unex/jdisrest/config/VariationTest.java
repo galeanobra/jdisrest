@@ -9,11 +9,13 @@ import es.unex.jdisrest.util.SolutionVariables;
 import es.unex.jdisrest.util.SolutionVariables.Encoding;
 import org.junit.jupiter.api.Test;
 import org.uma.jmetal.operator.crossover.CrossoverOperator;
+import org.uma.jmetal.operator.crossover.impl.NullCrossover;
 import org.uma.jmetal.operator.crossover.impl.SBXCrossover;
 import org.uma.jmetal.operator.crossover.impl.SinglePointCrossover;
 import org.uma.jmetal.operator.mutation.MutationOperator;
 import org.uma.jmetal.operator.mutation.impl.BitFlipMutation;
 import org.uma.jmetal.operator.mutation.impl.CompositeMutation;
+import org.uma.jmetal.operator.mutation.impl.NullMutation;
 import org.uma.jmetal.operator.mutation.impl.PolynomialMutation;
 import org.uma.jmetal.solution.binarysolution.BinarySolution;
 import org.uma.jmetal.solution.compositesolution.CompositeSolution;
@@ -21,8 +23,10 @@ import org.uma.jmetal.solution.doublesolution.DoubleSolution;
 import org.uma.jmetal.solution.integersolution.IntegerSolution;
 import org.uma.jmetal.util.binarySet.BinarySet;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static es.unex.jdisrest.config.AlgorithmConfigTest.properties;
 import static es.unex.jdisrest.config.TestProblems.mixed;
@@ -32,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * The operators of a configuration: those of the single segment of a flat problem of each
  * encoding, used as they are, and the composite operators of a composite problem, which keep every
  * segment within its bounds and its bit lengths and never change the parents; PAES without a
- * crossover; and the rules of the record.
+ * crossover; frozen segments; and the rules of the record.
  */
 class VariationTest {
 
@@ -188,6 +192,108 @@ class VariationTest {
                         "a run and a later change never share a crossover"),
                 () -> assertNotSame(firstMutation.getOperators().getLast(), secondMutation.getOperators().getLast(),
                         "nor a mutation"));
+    }
+
+    // ── Frozen segments ───────────────────────────────────────────────────────
+
+    /** The operators of {@link #mixedLayout()}, each of which changes its segment whenever it acts. */
+    private static Variation alwaysVarying() {
+        return variation(mixedLayout(), "algorithm=nsgaii", "maxEvaluations=100",
+                "ints.crossover=blxAlpha", "ints.crossover.probability=1", "ints.mutation=random",
+                "ints.mutation.probability=1", "reals.crossover.probability=1", "reals.mutation.probability=1",
+                "bits.crossover=uniform", "bits.crossover.probability=1", "bits.mutation.probability=1");
+    }
+
+    /** The values of segment {@code index} of a composite solution, one per bit for bits. */
+    private static List<Number> segment(CompositeSolution solution, int index) {
+        return SolutionVariables.flatten(solution.variables().get(index));
+    }
+
+    @Test
+    void aFrozenSegmentPassesUnchangedFromAParentToEachChild() {
+        Variation variation = alwaysVarying();
+        CrossoverOperator<CompositeSolution> crossover = variation.createCrossover(Set.of("ints", "bits"));
+        MutationOperator<CompositeSolution> mutation = variation.createMutation(Set.of("ints", "bits"));
+        List<CompositeSolution> parents = List.of(mixed().createSolution(), mixed().createSolution());
+        int changedReals = 0;
+
+        for (int run = 0; run < RUNS; run++) {
+            List<CompositeSolution> children = crossover.execute(parents).stream().map(mutation::execute).toList();
+
+            for (int child = 0; child < 2; child++) {
+                CompositeSolution parent = parents.get(child);
+                CompositeSolution offspring = children.get(child);
+                assertEquals(segment(parent, 0), segment(offspring, 0), "child " + child + " keeps the ints of its parent");
+                assertEquals(segment(parent, 2), segment(offspring, 2), "and its bits");
+                assertTrue(withinBounds(offspring), "and stays within the bounds");
+                if (!segment(parent, 1).equals(segment(offspring, 1))) {
+                    changedReals++;
+                }
+            }
+            parents = children;
+        }
+        int changed = changedReals;
+        assertTrue(changed > RUNS, () -> "the reals, which are not frozen, change in most children, not "
+                + changed + " of " + 2 * RUNS);
+    }
+
+    @Test
+    void aFrozenSegmentGetsTheNullOperatorsOfJMetal() {
+        Variation variation = variation(mixedLayout(), "algorithm=nsgaii", "maxEvaluations=100");
+
+        var crossover = (SafeCompositeCrossover) variation.<CompositeSolution>createCrossover(Set.of("reals"));
+        var mutation = (CompositeMutation) variation.<CompositeSolution>createMutation(Set.of("reals"));
+        var unfrozen = (SafeCompositeCrossover) variation.<CompositeSolution>createCrossover(Set.of());
+        var unfrozenMutation = (CompositeMutation) variation.<CompositeSolution>createMutation(Set.of());
+
+        assertAll(
+                () -> assertEquals(List.of(IntegerSBXCrossover.class, NullCrossover.class, SinglePointCrossover.class),
+                        crossover.getOperators().stream().map(Object::getClass).toList(), "a null crossover for the reals"),
+                () -> assertEquals(List.of(IntegerPolynomialMutation.class, NullMutation.class, BitFlipMutation.class),
+                        mutation.getOperators().stream().map(Object::getClass).toList(), "and a null mutation"),
+                () -> assertEquals(List.of(IntegerSBXCrossover.class, SBXCrossover.class, SinglePointCrossover.class),
+                        unfrozen.getOperators().stream().map(Object::getClass).toList(),
+                        "freezing no segment builds the usual crossover"),
+                () -> assertEquals(List.of(IntegerPolynomialMutation.class, PolynomialMutation.class, BitFlipMutation.class),
+                        unfrozenMutation.getOperators().stream().map(Object::getClass).toList(), "and mutation"));
+    }
+
+    @Test
+    void paesFreezesItsMutationOnly() {
+        Variation variation = variation(mixedLayout(), "algorithm=paes", "maxEvaluations=100");
+
+        var mutation = (CompositeMutation) variation.<CompositeSolution>createMutation(Set.of("ints"));
+        var exception = assertThrows(IllegalStateException.class, () -> variation.createCrossover(Set.of("ints")));
+
+        assertAll(
+                () -> assertInstanceOf(NullMutation.class, mutation.getOperators().getFirst(), "the ints do not mutate"),
+                () -> assertEquals("the configuration has no crossover", exception.getMessage(), "PAES does not cross"));
+    }
+
+    @Test
+    void onlySomeSegmentsOfACompositeCanBeFrozen() {
+        Variation composite = variation(mixedLayout(), "algorithm=nsgaii", "maxEvaluations=100");
+        Variation flat = variation(SolutionLayout.real(12), "algorithm=nsgaii", "maxEvaluations=100");
+        Set<String> withNull = new HashSet<>();
+        withNull.add(null);
+
+        assertAll(
+                () -> assertEquals("cannot freeze 'other', 'real': the segments are ints, reals, bits",
+                        assertThrows(IllegalArgumentException.class,
+                                () -> composite.createCrossover(Set.of("reals", "real", "other"))).getMessage(),
+                        "names that are not those of segments"),
+                () -> assertEquals("cannot freeze every segment: the variation would never change a solution",
+                        assertThrows(IllegalArgumentException.class,
+                                () -> composite.createMutation(Set.of("ints", "reals", "bits"))).getMessage(),
+                        "every segment"),
+                () -> assertEquals("cannot freeze 'real': only the segments of composite solutions can be frozen",
+                        assertThrows(IllegalArgumentException.class,
+                                () -> flat.createMutation(Set.of("real"))).getMessage(),
+                        "the single segment of a problem that is not composite"),
+                () -> assertThrows(NullPointerException.class, () -> composite.createCrossover(null), "no set"),
+                () -> assertThrows(NullPointerException.class, () -> composite.createMutation(withNull), "a null name"),
+                () -> assertInstanceOf(SBXCrossover.class, flat.createCrossover(Set.of()),
+                        "but freezing nothing is always possible"));
     }
 
     // ── The record ────────────────────────────────────────────────────────────

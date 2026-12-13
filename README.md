@@ -318,7 +318,8 @@ jdisrest/
   probabilities and parameters, traces folder) from a properties file, and
   checks them before anything starts. Problems of every encoding: real,
   integer and binary variables, and composites of them, with the operators
-  of each segment under its name (`SolutionLayout`, `Variation`).
+  of each segment under its name (`SolutionLayout`, `Variation`, which can
+  also build them with some segments frozen).
 - `es.unex.jdisrest.config.ConfiguredMaster`: launcher that runs a master
   for a problem class of any encoding with such a file, or only validates
   the file (`--check`). A program that builds its problem itself calls
