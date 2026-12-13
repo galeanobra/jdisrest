@@ -114,7 +114,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * when {@link #run()} was called again, looped on the closed client until the error limit
  * instead of throwing.
  *
- * <h2>Changes in 1.3.1</h2>
+ * <h2>Changes in 1.4.0</h2>
  * Earlier versions counted a {@code GET /next} that timed out as a failed exchange, so a master
  * that took more than four minutes to hand out tasks lost its workers although it was alive.
  *

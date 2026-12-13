@@ -156,7 +156,7 @@ class OneMasterAtATimeIT {
         HttpResponse<String> answer = get(url() + "/api/v1/tasks/next?workerId=w1");
 
         assertEquals(200, answer.statusCode(),
-                "before 1.3.1 the steady-state master, stopped by its shutdown, answered 410 for it: " + answer.body());
+                "before 1.4.0 the steady-state master, stopped by its shutdown, answered 410 for it: " + answer.body());
         assertEquals(1, JSON.readTree(answer.body()).get("taskId").asLong());
         assertEquals(50, MasterFacade.getMaxEvaluations(), "the new run's budget, not the first one's");
         assertEquals(1, MasterFacade.getTotalTasksDispatched(), "the counters start again with the new run");
