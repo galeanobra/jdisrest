@@ -104,6 +104,16 @@ final class PAESState<S extends Solution<?>> {
     // ── Search ───────────────────────────────────────────────────────────────
 
     /**
+     * Whether the first result has been integrated, so that {@link #nextCandidate()} mutates the
+     * current solution or an archive member.
+     *
+     * @return {@code true} once there is a current solution
+     */
+    boolean hasCurrent() {
+        return current != null;
+    }
+
+    /**
      * Returns the next solution to evaluate: a mutated copy of the current solution or, with
      * probability {@code archiveSelectionProbability}, of a random archive member. Until the first
      * result has been integrated there is no current solution, so a random solution is returned.

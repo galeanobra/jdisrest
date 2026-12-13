@@ -297,7 +297,8 @@ jdisrest/
   `WarmStart.initialPopulation` implements it in one line for a file of rows
   like those of the `VAR` traces, which `es.unex.jdisrest.util.TraceReader`
   reads back into solutions, so a run can start from the variables another
-  run of the same problem wrote.
+  run of the same problem wrote. A program can instead give a steady-state
+  algorithm its initial solutions with `setInitialSolutions`.
 - `es.unex.jdisrest.distributed.KnownOptimum`: optional interface implemented
   by problems whose optimum is known and attainable; the steady-state
   algorithms end the run once a feasible result reaches it.

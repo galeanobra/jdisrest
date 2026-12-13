@@ -1,16 +1,22 @@
 package es.unex.jdisrest.distributed;
 
+import es.unex.jdisrest.operator.SafeCompositeCrossover;
 import org.junit.jupiter.api.Test;
 import org.uma.jmetal.component.catalogue.common.termination.impl.TerminationByEvaluations;
 import org.uma.jmetal.operator.crossover.CrossoverOperator;
+import org.uma.jmetal.operator.crossover.impl.NullCrossover;
 import org.uma.jmetal.operator.mutation.MutationOperator;
+import org.uma.jmetal.operator.mutation.impl.CompositeMutation;
+import org.uma.jmetal.operator.mutation.impl.NullMutation;
 import org.uma.jmetal.operator.selection.SelectionOperator;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.solution.Solution;
 import org.uma.jmetal.solution.binarysolution.BinarySolution;
 import org.uma.jmetal.solution.compositesolution.CompositeSolution;
 import org.uma.jmetal.solution.integersolution.IntegerSolution;
+import org.uma.jmetal.solution.integersolution.impl.DefaultIntegerSolution;
 import org.uma.jmetal.util.binarySet.BinarySet;
+import org.uma.jmetal.util.bounds.Bounds;
 import org.uma.jmetal.util.comparator.dominanceComparator.impl.DominanceWithConstraintsComparator;
 
 import java.io.ByteArrayOutputStream;
@@ -18,7 +24,9 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,7 +40,8 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * The parts of {@link SteadyStateEvolutionaryAlgorithm} that need no REST server: how the two
  * offspring of a task are taken from whatever the crossover returns ({@code child} and
- * {@code secondChild}), the duplicate filter on binary variables, the rows of the lineage log, and
+ * {@code secondChild}), the duplicate filter on binary variables, the rows of the lineage log, a
+ * start from given solutions, and
  * what the master takes from the workers once the algorithm has ended its run, tested on an
  * algorithm built without its server (constructing a real one starts Spring). The rest of the
  * class is exercised end to end.
@@ -316,6 +325,195 @@ class SteadyStateEvolutionaryAlgorithmTest {
         assertEquals(List.of("r," + better.getIdentifier() + ",1,,,,,,1,1,0.0",
                 "r," + worse.getIdentifier() + ",2,,,,,,0,,10.0"), lines.subList(3, lines.size()),
             "the better result takes the place of task 1, the worst member; the worse one does not enter");
+    }
+
+    // ── Given initial solutions ───────────────────────────────────────────────
+
+    /**
+     * An algorithm without REST server for solutions of two integers, which crosses them with
+     * {@link #swapSecond swapSecond(2)}, mutates them with {@code mutation} and starts from
+     * {@code given}. Its population is empty until a result comes back, so it cannot mate yet.
+     */
+    static SteadyStateEvolutionaryAlgorithm<IntegerSolution> startedFrom(MutationOperator<IntegerSolution> mutation,
+                                                                         IntegerSolution... given) {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = new SteadyStateEvolutionaryAlgorithm<>(
+            new RestWorkerTest.TestProblem<>(() -> intSolution(0, 0), s -> { }), 4, swapSecond(2), mutation,
+            new InTurn(), new DominanceWithConstraintsComparator<>(), new TerminationByEvaluations(100));
+        algorithm.setInitialSolutions(List.of(given));
+        return algorithm;
+    }
+
+    /** The variables of the solution of each task. */
+    static List<List<Integer>> variables(List<ParallelTask<IntegerSolution>> tasks) {
+        return tasks.stream().map(task -> task.getContents().variables()).toList();
+    }
+
+    /** The next {@code count} tasks of an algorithm. */
+    static <S extends Solution<?>> List<ParallelTask<S>> next(SteadyStateEvolutionaryAlgorithm<S> algorithm, int count) {
+        List<ParallelTask<S>> tasks = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            tasks.add(algorithm.createNewTask());
+        }
+        return tasks;
+    }
+
+    @Test
+    void theInitialTasksHoldCopiesOfEveryGivenSolutionHoweverManyTheAlgorithmAsksFor() {
+        IntegerSolution first = intSolution(1, 10);
+        IntegerSolution second = intSolution(2, 20);
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = startedFrom(ADD_100, first, second);
+        first.variables().set(0, 7);  // after the call: the run keeps what it was given
+        List<ParallelTask<IntegerSolution>> initial = new ArrayList<>();
+
+        String log = stderrOf(() -> initial.addAll(algorithm.createInitialTasks()));
+
+        assertAll(
+            () -> assertEquals(List.of(List.of(1, 10), List.of(2, 20)), variables(initial),
+                "both of them, though the population holds four"),
+            () -> assertNotSame(second, initial.get(1).getContents()),
+            () -> assertTrue(log.contains("The run starts from the solutions given to it: 2 (the algorithm asks for 4)"),
+                log));
+    }
+
+    @Test
+    void untilThePopulationCanMateEachTaskHoldsAChildOfTheGivenSolutions() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm =
+            startedFrom(ADD_100, intSolution(1, 10), intSolution(2, 20));
+        algorithm.createInitialTasks();
+
+        Set<List<Integer>> children = new HashSet<>(variables(next(algorithm, 20)));
+
+        // The child of (a, x) and (b, y) is (a + 100, y): the crossover gives it the second
+        // variable of the second parent, the mutation adds 100 to the first; a random solution
+        // of this problem would be (0, 0).
+        assertTrue(Set.of(List.of(101, 10), List.of(101, 20), List.of(102, 10), List.of(102, 20)).containsAll(children),
+            children.toString());
+        assertTrue(children.size() > 1, "parents picked at random: " + children);
+    }
+
+    @Test
+    void aChildThatRepeatsAGivenSolutionIsBredAgain() {
+        // Without a mutation, a child of a solution with itself repeats it; the children of the
+        // two solutions with each other, (1, 20) and (2, 10), repeat neither.
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm =
+            startedFrom(new NullMutation<>(), intSolution(1, 10), intSolution(2, 20));
+        algorithm.createInitialTasks();
+
+        Set<List<Integer>> children = new HashSet<>(variables(next(algorithm, 20)));
+
+        assertTrue(Set.of(List.of(1, 20), List.of(2, 10)).containsAll(children), children.toString());
+    }
+
+    @Test
+    void aChildThatStillRepeatsAGivenSolutionAfter1000AttemptsIsUsedWithAWarning() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = startedFrom(new NullMutation<>(), intSolution(1, 10));
+        algorithm.createInitialTasks();
+        List<ParallelTask<IntegerSolution>> tasks = new ArrayList<>();
+
+        String log = stderrOf(() -> tasks.addAll(next(algorithm, 1)));
+
+        assertEquals(List.of(List.of(1, 10)), variables(tasks), "the only child of a solution with itself");
+        assertTrue(log.contains("Could not breed a non-duplicate child of the given solutions after 1000 retries, "
+            + "using the last one"), log);
+    }
+
+    @Test
+    void theChildrenOfGivenCompositesKeepTheirValuesInAFrozenSegment() {
+        // The first segment frozen with the null operators of jMetal, as Variation builds them for
+        // a frozen segment; the second crossed and mutated.
+        SteadyStateEvolutionaryAlgorithm<CompositeSolution> algorithm = new SteadyStateEvolutionaryAlgorithm<>(
+            new RestWorkerTest.TestProblem<>(() -> new CompositeSolution(List.of(intSolution(0, 0), intSolution(0, 0))),
+                s -> { }), 4,
+            new SafeCompositeCrossover(List.of(new NullCrossover<IntegerSolution>(), swapSecond(2))),
+            new CompositeMutation(List.of(new NullMutation<IntegerSolution>(), ADD_100)), null,
+            new DominanceWithConstraintsComparator<>(), new TerminationByEvaluations(100));
+        algorithm.setInitialSolutions(List.of(
+            new CompositeSolution(List.of(intSolution(1, 10), intSolution(5, 50))),
+            new CompositeSolution(List.of(intSolution(2, 20), intSolution(6, 60)))));
+        algorithm.createInitialTasks();
+
+        for (ParallelTask<CompositeSolution> task : next(algorithm, 20)) {
+            List<Integer> frozen = ((IntegerSolution) task.getContents().variables().get(0)).variables();
+            List<Integer> varied = ((IntegerSolution) task.getContents().variables().get(1)).variables();
+            assertTrue(Set.of(List.of(1, 10), List.of(2, 20)).contains(frozen), "the segment of a given solution: " + frozen);
+            assertTrue(Set.of(105, 106).contains(varied.get(0)) && Set.of(50, 60).contains(varied.get(1)),
+                "crossed and mutated: " + varied);
+        }
+    }
+
+    @Test
+    void theChildrenOfTheGivenSolutionsAreNotedAsOffspringOfTheirInitialTasks() throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        List<ParallelTask<IntegerSolution>> initial;
+        ParallelTask<IntegerSolution> child;
+        try (Lineage lineage = new Lineage(output, "test")) {
+            SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm =
+                startedFrom(ADD_100, intSolution(1, 10), intSolution(2, 20));
+            algorithm.setLineage(lineage);
+            initial = algorithm.createInitialTasks();
+            child = algorithm.createNewTask();
+        }
+
+        // The child of (a, x) and (b, y) is (a + 100, y), so its values name its parents, which
+        // are the same solution half the time.
+        long first = initial.get(0).getIdentifier();
+        long second = initial.get(1).getIdentifier();
+        List<Integer> values = child.getContents().variables();
+        long parent1 = values.get(0) == 101 ? first : second;
+        long parent2 = values.get(1) == 10 ? first : second;
+        assertEquals(List.of(Lineage.HEADER,
+                "c," + first + ",0,initial,,,,,,,1 10",
+                "c," + second + ",0,initial,,,,,,,2 20",
+                "c," + child.getIdentifier() + ",0,offspring," + parent1 + "," + parent2 + ","
+                    + (parent1 == parent2 ? "==" : "12") + ",0,,," + values.get(0) + " " + values.get(1)),
+            lines(output.toByteArray()));
+    }
+
+    @Test
+    void givenSolutionsThatDoNotFitTheProblemAreRefusedAndChangeNothing() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = startedFrom(ADD_100, intSolution(1, 10));
+        IntegerSolution twoObjectives = new DefaultIntegerSolution(List.of(Bounds.create(0, 10), Bounds.create(0, 10)), 2, 0);
+        List<IntegerSolution> withANull = new ArrayList<>(List.of(intSolution(3, 30)));
+        withANull.add(null);
+
+        assertAll(
+            () -> assertEquals("no initial solution: give at least one, or null to start as usual",
+                assertThrows(IllegalArgumentException.class, () -> algorithm.setInitialSolutions(List.of())).getMessage()),
+            () -> assertEquals("initial solution 1 is null",
+                assertThrows(IllegalArgumentException.class, () -> algorithm.setInitialSolutions(withANull)).getMessage()),
+            () -> assertEquals("initial solution 1 does not fit TestProblem: its variables are int (3), where those "
+                    + "of the problem are int (2)",
+                assertThrows(IllegalArgumentException.class,
+                    () -> algorithm.setInitialSolutions(List.of(intSolution(3, 30), intSolution(4, 40, 400)))).getMessage()),
+            () -> assertEquals("initial solution 0 does not fit TestProblem: its number of objectives is 2, not 1",
+                assertThrows(IllegalArgumentException.class,
+                    () -> algorithm.setInitialSolutions(List.of(twoObjectives))).getMessage()),
+            () -> assertEquals(List.of(List.of(1, 10)), variables(algorithm.createInitialTasks()),
+                "the solutions given before"));
+    }
+
+    @Test
+    void givenSolutionsOfAnotherEncodingAreRefused() {
+        SteadyStateEvolutionaryAlgorithm<CompositeSolution> algorithm = new SteadyStateEvolutionaryAlgorithm<>(
+            new RestWorkerTest.TestProblem<>(() -> new CompositeSolution(List.of(intSolution(0), binary("000", "00"))),
+                s -> { }), 4, null, null, null, new DominanceWithConstraintsComparator<>(),
+            new TerminationByEvaluations(100));
+
+        assertEquals("initial solution 0 does not fit TestProblem: its variables are a composite of int (1), "
+                + "binary (4, bits [2, 2]), where those of the problem are a composite of int (1), binary (5, bits [3, 2])",
+            assertThrows(IllegalArgumentException.class, () -> algorithm.setInitialSolutions(
+                List.of(new CompositeSolution(List.of(intSolution(1), binary("01", "10")))))).getMessage());
+    }
+
+    @Test
+    void withoutGivenSolutionsTheRunStartsAsUsual() {
+        SteadyStateEvolutionaryAlgorithm<IntegerSolution> algorithm = startedFrom(ADD_100, intSolution(1, 10));
+
+        algorithm.setInitialSolutions(null);
+
+        assertEquals(List.of(List.of(0, 0), List.of(0, 0), List.of(0, 0), List.of(0, 0)),
+            variables(algorithm.createInitialTasks()), "random solutions of the problem");
+        assertEquals(List.of(List.of(0, 0)), variables(next(algorithm, 1)), "and a random one before the first result");
     }
 
     // ── Task identifiers ──────────────────────────────────────────────────────

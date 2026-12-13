@@ -40,11 +40,13 @@ import java.util.stream.IntStream;
  *
  * <h2>Initial population and result</h2>
  * <p>The initial solutions come from
- * {@link SteadyStateEvolutionaryAlgorithm#createInitialSolutions(int)}, so a warm start is used
- * when there is one (solution {@code i} for subproblem {@code i}); an initial solution that
- * duplicates an earlier one is replaced by a random one. {@link #getResult()} returns the feasible
- * solutions of the archive, as the other algorithms do. Every random draw (subproblem, mating
- * scope, parents) comes from {@link JMetalRandom}, so its seed covers MOEA/D too.
+ * {@link SteadyStateEvolutionaryAlgorithm#createInitialSolutions(int)}, so given solutions or a
+ * warm start are used when there are some (solution {@code i} for subproblem {@code i}); an
+ * initial solution that duplicates an earlier one is replaced by a solution of
+ * {@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()}: a random one, or a child of
+ * the given solutions. {@link #getResult()} returns the feasible solutions of the archive, as the
+ * other algorithms do. Every random draw (subproblem, mating scope, parents) comes from
+ * {@link JMetalRandom}, so its seed covers MOEA/D too.
  *
  * <h2>Weight vectors</h2>
  * <p>The weight vectors, one per subproblem, come from {@link MOEADWeights}:
@@ -253,9 +255,10 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
     /**
      * One task per initial solution of
      * {@link SteadyStateEvolutionaryAlgorithm#createInitialSolutions(int)
-     * createInitialSolutions(populationSize)} (the warm start when there is one, random solutions
-     * otherwise), task {@code i} for subproblem {@code i}. A solution whose variables equal those
-     * of an earlier one is replaced by a random solution, up to 1000
+     * createInitialSolutions(populationSize)} (the given solutions or the warm start when there
+     * are some, random solutions otherwise), task {@code i} for subproblem {@code i}. A solution
+     * whose variables equal those of an earlier one is replaced by a solution of
+     * {@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()}, up to 1000
      * times; a duplicate that survives is kept with a warning, and is discarded when its result
      * arrives. A warm start with more solutions than subproblems assigns solution {@code i} to
      * subproblem {@code i % populationSize}; one with fewer leaves the remaining slots to the
@@ -273,7 +276,9 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
             S s = initial.get(i);
             boolean duplicate = !seen.add(solutionKey(s));
             for (int attempt = 0; duplicate && attempt < MAX_DUPLICATE_RETRIES; attempt++) {
-                s = problem.createSolution();
+                synchronized (population) {  // the lock that guards the operators
+                    s = createStartingSolution();
+                }
                 duplicate = !seen.add(solutionKey(s));
             }
             if (duplicate) {
@@ -286,7 +291,7 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
         }
         if (keptDuplicates > 0) {
             Log.warn("MOEAD: " + keptDuplicates + " initial solution(s) still duplicate another one after "
-                    + MAX_DUPLICATE_RETRIES + " random replacements — they are discarded when evaluated");
+                    + MAX_DUPLICATE_RETRIES + " replacements — they are discarded when evaluated");
         }
         return list;
     }
@@ -395,7 +400,9 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
      * {@link SteadyStateEvolutionaryAlgorithm#secondChild}); a pair with a duplicate of a member is
      * created again, up to 1000 attempts, after which a warning is logged if the last attempt
      * still produced one. While the population is empty (more workers than initial tasks, or
-     * every initial result still on its way) the task holds a random solution instead.
+     * every initial result still on its way) the task holds a solution of
+     * {@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()} instead: a random one or,
+     * in a run started from given solutions, a child of them.
      */
     @Override
     @SuppressWarnings("unchecked")
@@ -411,10 +418,10 @@ public class MOEAD<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorit
         synchronized (population) {
             subP = rnd.nextInt(0, populationSize - 1);
             if (population.isEmpty()) {
-                // No parent yet: a random solution, as the base class does before it can mate.
+                // No parent yet: a starting solution, as the base class makes before it can mate.
                 long id = createTaskIdentifier();
                 taskSubproblemMap.put(id, subP);
-                return ParallelTask.create(id, problem.createSolution());
+                return ParallelTask.create(id, createStartingSolution());
             }
             S c0, c1;
             boolean duplicate;

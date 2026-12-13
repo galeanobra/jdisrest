@@ -57,11 +57,14 @@ import java.util.List;
  * </ul>
  *
  * <h2>Outputs</h2>
- * <p>A warm start ({@link SteadyStateEvolutionaryAlgorithm#createInitialSolutions}) provides only the
- * first solution. Every {@code archiveSize} evaluations (times the trace cadence) the traces write
- * the external archive (see {@link ResultSource#EXTERNAL_ARCHIVE}) to {@code aVAR}/{@code aFUN} and
- * the PAES archive to {@code VAR}/{@code FUN}, so that a run that is killed keeps the set
- * {@link #getResult()} returns by default.
+ * <p>A warm start or given solutions ({@link SteadyStateEvolutionaryAlgorithm#createInitialSolutions})
+ * provide only the first solution; before its result arrives, the candidates are mutated copies
+ * of the given solutions, if there are some
+ * ({@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()}). Every {@code archiveSize}
+ * evaluations (times the trace cadence) the traces write the external archive (see
+ * {@link ResultSource#EXTERNAL_ARCHIVE}) to {@code aVAR}/{@code aFUN} and the PAES archive to
+ * {@code VAR}/{@code FUN}, so that a run that is killed keeps the set {@link #getResult()}
+ * returns by default.
  *
  * @param <S> the solution type
  * @author Francisco Luna (Universidad de Málaga)
@@ -171,9 +174,10 @@ public class PAES<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorith
     }
 
     /**
-     * A (1+1) strategy starts from a single solution, the first one of a warm start if there is
-     * one. Workers that ask for work before its result arrives get random solutions from
-     * {@link #createNewTask()}.
+     * A (1+1) strategy starts from a single solution, the first one of the given solutions or of a
+     * warm start if there are some. Workers that ask for work before its result arrives get
+     * solutions of {@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()} from
+     * {@link #createNewTask()}: random ones, or mutated copies of the given solutions.
      */
     @Override
     public List<ParallelTask<S>> createInitialTasks() {
@@ -184,15 +188,16 @@ public class PAES<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorith
     }
 
     /**
-     * Returns a mutated copy of the current solution (or of an archive member), or a random
-     * solution before the first result. Runs on the HTTP thread of the worker that asks, under
-     * the population lock.
+     * Returns a mutated copy of the current solution (or of an archive member) or, before the
+     * first result, a solution of {@link SteadyStateEvolutionaryAlgorithm#createStartingSolution()}:
+     * a random one, or a mutated copy of a given solution. Runs on the HTTP thread of the worker
+     * that asks, under the population lock.
      */
     @Override
     public ParallelTask<S> createNewTask() {
         S candidate;
         synchronized (population) {
-            candidate = paes.nextCandidate();
+            candidate = paes.hasCurrent() ? paes.nextCandidate() : createStartingSolution();
         }
         return ParallelTask.create(createTaskIdentifier(), candidate);
     }

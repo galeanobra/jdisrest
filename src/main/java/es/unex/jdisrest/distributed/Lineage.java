@@ -36,8 +36,11 @@ import java.util.zip.GZIPOutputStream;
  *   <li>{@code c} rows, when a solution is created. {@code evaluation} is the number of results
  *       processed so far; {@code kind} is {@code initial} (a solution of the initial population),
  *       {@code random} (a random solution, created while the population holds two members or
- *       fewer) or {@code offspring} (a child of two parents of the population); {@code parent1}
- *       and {@code parent2} are the tasks of the parents of an offspring; {@code source} has one
+ *       fewer) or {@code offspring} (a child of two parents of the population or, in a run started
+ *       from given solutions ({@link SteadyStateEvolutionaryAlgorithm#setInitialSolutions}), a
+ *       child created while the population holds two members or fewer, whose two parents are
+ *       initial solutions, possibly the same one); {@code parent1} and {@code parent2} are the
+ *       tasks of the parents of an offspring; {@code source} has one
  *       character per value of the solution's flat vector ({@link SolutionVariables#flatten}) after
  *       the crossover: {@code 1} or {@code 2} if it is the value of that parent, {@code =} if both
  *       parents have that value, and {@code 0} if neither has it (a crossover that combines the
@@ -83,7 +86,7 @@ public final class Lineage implements Closeable {
         INITIAL("initial"),
         /** A random solution, created while the population is too small to mate. */
         RANDOM("random"),
-        /** A child of two parents of the population. */
+        /** A child of two parents: of the population or, in a run started from given solutions, initial ones. */
         OFFSPRING("offspring");
 
         private final String label;

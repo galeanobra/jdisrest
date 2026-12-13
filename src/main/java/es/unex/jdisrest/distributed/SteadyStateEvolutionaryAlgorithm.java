@@ -19,9 +19,11 @@ import org.uma.jmetal.util.observable.impl.DefaultObservable;
 import org.uma.jmetal.util.pseudorandom.JMetalRandom;
 import es.unex.jdisrest.util.Log;
 import es.unex.jdisrest.util.SolutionVariables;
+import es.unex.jdisrest.util.SolutionVariables.VectorLayout;
 import es.unex.jdisrest.util.TraceWriter;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -36,8 +38,9 @@ import java.util.stream.IntStream;
  * <p>Provides the shared infrastructure common to all steady-state variants (NSGA-II,
  * SMS-EMOA, MOEA/D): population management, offspring generation (selection → crossover →
  * mutation), duplicate detection via {@link #populationSignatures}, periodic trace output, an
- * optional lineage log ({@link #setLineage}), warm-start loading through {@link WarmStart}, and
- * the main {@link #run()} loop that drives
+ * optional lineage log ({@link #setLineage}), warm-start loading through {@link WarmStart} or a
+ * start from given solutions ({@link #setInitialSolutions}), and the main {@link #run()} loop
+ * that drives
  * the algorithm until the stopping criterion is met, a result reaches the optimum the problem
  * declares ({@link KnownOptimum}), the hypervolume of the front of the results stagnates (an
  * optional {@link HypervolumeStagnation}, see {@link #setStagnation}) or a stop is requested.
@@ -176,6 +179,26 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /** The stagnation criterion (see {@link #setStagnation}), or {@code null} for none. */
     private volatile HypervolumeStagnation stagnation;
 
+    /** Copies of the solutions given with {@link #setInitialSolutions}, or {@code null} for none. */
+    private volatile List<S> givenSolutions;
+
+    /**
+     * The solutions that {@link #createStartingSolution()} breeds from in a run started from given
+     * solutions, or {@code null} in other runs. Read and replaced under the population lock.
+     */
+    private StartingParents<S> startingParents;
+
+    /**
+     * Solutions to breed from while the algorithm cannot mate yet, with the keys of their
+     * variables ({@link #solutionKey}), which its children must not repeat.
+     */
+    private record StartingParents<T>(List<T> solutions, Set<List<?>> keys) {
+    }
+
+    /** A child of the starting parents, with what the lineage log notes of it. */
+    private record Bred<T>(T child, T parent1, T parent2, T crossed) {
+    }
+
     /**
      * Sets how often traces are written: every {@code populationSize * cadence} evaluations,
      * clamped to a cadence of at least 1. The final state of the run is traced in any case (see
@@ -230,6 +253,100 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      */
     public HypervolumeStagnation getStagnation() {
         return stagnation;
+    }
+
+    /**
+     * Starts the run from these solutions instead of random ones or those of the warm-start file
+     * ({@link WarmStart#FILE}, which is then ignored): {@link #createInitialSolutions(int)} returns
+     * copies of all of them, however many it is asked for, and every one is evaluated, whatever
+     * objectives it holds. Until the algorithm can mate, tasks hold children of them instead of
+     * random solutions ({@link #createStartingSolution()}), so that every solution the run
+     * evaluates descends from them, and keeps their values in the segments that the variation
+     * leaves frozen ({@link es.unex.jdisrest.config.Variation#createCrossover(Set)}). NSGA-II,
+     * SMS-EMOA and MOEA/D start from all of them; PAES starts from the first and breeds from all
+     * of them. Off unless set. Call it before {@link #run()}.
+     *
+     * <p>Each solution must have the layout of the solutions of the problem (the encoding and the
+     * size of each segment, and the length of each binary variable: {@link SolutionVariables#layoutOf})
+     * and their numbers of objectives and constraints; the layout of the problem's solutions is
+     * read from one it creates, which draws the random numbers of its initial values. Their values
+     * are not checked against the bounds of the problem: they are evaluated as they are.
+     *
+     * @param solutions at least one solution of the problem, which this method copies, so that a
+     *                  later change to them does not reach the run; or {@code null} to start as
+     *                  usual
+     * @throws IllegalArgumentException if {@code solutions} is empty, or one of them is
+     *                                  {@code null} or does not fit the solutions of the problem;
+     *                                  nothing changes then
+     */
+    @SuppressWarnings("unchecked")
+    public void setInitialSolutions(List<? extends S> solutions) {
+        if (solutions == null) {
+            synchronized (population) {
+                givenSolutions = null;
+                startingParents = null;
+            }
+            return;
+        }
+        if (solutions.isEmpty()) {
+            throw new IllegalArgumentException("no initial solution: give at least one, or null to start as usual");
+        }
+        for (int i = 0; i < solutions.size(); i++) {
+            if (solutions.get(i) == null) {
+                throw new IllegalArgumentException("initial solution " + i + " is null");
+            }
+        }
+        VectorLayout layout = SolutionVariables.layoutOf(problem.createSolution());
+        List<S> copies = new ArrayList<>(solutions.size());
+        for (int i = 0; i < solutions.size(); i++) {
+            S solution = solutions.get(i);
+            VectorLayout its;
+            try {
+                its = SolutionVariables.layoutOf(solution);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("initial solution " + i + " cannot be sent to the workers: "
+                        + e.getMessage(), e);
+            }
+            if (!its.equals(layout)) {
+                throw new IllegalArgumentException("initial solution " + i + " does not fit " + problem.name()
+                        + ": its variables are " + describe(its) + ", where those of the problem are "
+                        + describe(layout));
+            }
+            requireFit(i, "objectives", solution.objectives().length, problem.numberOfObjectives());
+            requireFit(i, "constraints", solution.constraints().length, problem.numberOfConstraints());
+            copies.add((S) solution.copy());
+        }
+        List<S> given = List.copyOf(copies);
+        synchronized (population) {
+            givenSolutions = given;
+            startingParents = startingParents(given);
+        }
+    }
+
+    /** Throws unless initial solution {@code index} has as many of {@code what} as the problem's. */
+    private void requireFit(int index, String what, int count, int expected) {
+        if (count != expected) {
+            throw new IllegalArgumentException("initial solution " + index + " does not fit " + problem.name()
+                    + ": its number of " + what + " is " + count + ", not " + expected);
+        }
+    }
+
+    /**
+     * A layout for a message: the encoding and the width of each segment, with the bits of each
+     * binary variable, for instance {@code a composite of int (3), double (2), binary (8, bits [5, 3])}.
+     */
+    private static String describe(VectorLayout layout) {
+        return layout.segments().stream()
+                .map(segment -> segment.encoding().wireName() + " (" + segment.width()
+                        + (segment.bitsPerVariable().isEmpty() ? "" : ", bits " + segment.bitsPerVariable()) + ")")
+                .collect(Collectors.joining(", ", layout.composite() ? "a composite of " : "", ""));
+    }
+
+    /** Starting parents of these solutions, which they keep, with their keys. */
+    private StartingParents<S> startingParents(List<S> solutions) {
+        Set<List<?>> keys = new HashSet<>();
+        solutions.forEach(solution -> keys.add(solutionKey(solution)));
+        return new StartingParents<>(List.copyOf(solutions), keys);
     }
 
     public SteadyStateEvolutionaryAlgorithm(String host, int port, Problem<S> problem, int populationSize,
@@ -369,18 +486,29 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /**
      * Creates one task per solution of {@link #createInitialSolutions(int)
      * createInitialSolutions(populationSize)}, in order, and notes each solution in the lineage
-     * log, if there is one ({@link #setLineage}).
+     * log, if there is one ({@link #setLineage}). In a run started from given solutions
+     * ({@link #setInitialSolutions}), {@link #createStartingSolution()} then breeds from copies of
+     * these solutions, which the lineage log knows by their tasks.
      */
     @Override
+    @SuppressWarnings("unchecked")
     public List<ParallelTask<S>> createInitialTasks() {
         List<ParallelTask<S>> initialTaskList = new ArrayList<>();
         Lineage log = lineage;
-        for (S solution : createInitialSolutions(populationSize)) {
+        List<S> initial = createInitialSolutions(populationSize);
+        for (S solution : initial) {
             long task = createTaskIdentifier();
             if (log != null) {
                 log.initial(task, evaluations, solution);
             }
             initialTaskList.add(ParallelTask.create(task, solution));
+        }
+        if (givenSolutions != null && !initial.isEmpty()) {
+            // Copies taken before any worker has the tasks, so that no result is written into them.
+            List<S> copies = initial.stream().map(solution -> (S) solution.copy()).toList();
+            synchronized (population) {
+                startingParents = startingParents(copies);
+            }
         }
 
         return initialTaskList;
@@ -389,7 +517,10 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     /**
      * Creates {@code count} unevaluated solutions for the initial tasks.
      *
-     * <p>When {@link WarmStart#FILE} exists and the problem implements {@link WarmStartCapable},
+     * <p>In a run started from given solutions ({@link #setInitialSolutions}) they are copies of
+     * all of them, however many {@code count} asks for, and {@link WarmStart#FILE} is not read: a
+     * warning says so when it exists. Otherwise, when {@link WarmStart#FILE} exists and the
+     * problem implements {@link WarmStartCapable},
      * the solutions are those of {@link WarmStartCapable#createInitialPopulationFromFile(int)},
      * which receives {@code count}, and the file is copied into the traces folder when one is set
      * (see {@link WarmStart#load}). Otherwise they are {@code count} results of
@@ -407,7 +538,17 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * @param count number of solutions requested
      * @return the solutions, not yet evaluated
      */
+    @SuppressWarnings("unchecked")
     protected List<S> createInitialSolutions(int count) {
+        List<S> given = givenSolutions;
+        if (given != null) {
+            if (Files.exists(WarmStart.FILE)) {
+                Log.warn(WarmStart.FILE + " found but ignored — the run starts from the solutions given to it");
+            }
+            Log.info("The run starts from the solutions given to it: " + given.size()
+                    + (given.size() == count ? "" : " (the algorithm asks for " + count + ")"));
+            return given.stream().map(solution -> (S) solution.copy()).collect(Collectors.toCollection(ArrayList::new));
+        }
         List<S> loaded = WarmStart.load(problem, count, WarmStart.FILE,
                 tracesFolder == null ? null : tracesFolder.toPath());
         if (loaded != null) {
@@ -497,9 +638,11 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * fails with an {@link IllegalStateException}. When either offspring duplicates a
      * population member the pair is created again, up to 1000 attempts;
      * if the last attempt still produced a duplicate, a warning is logged and it is used anyway.
-     * While the population holds two members or fewer the task holds a random solution instead.
-     * With a lineage log ({@link #setLineage}) both offspring, or the random solution, are noted
-     * in it, each with the parents it was bred from; the log does not change the random stream.
+     * While the population holds two members or fewer the task holds a solution of
+     * {@link #createStartingSolution()} instead: a random one or, in a run started from given
+     * solutions, a child of them. With a lineage log ({@link #setLineage}) both offspring, or that
+     * solution, are noted in it, each with the parents it was bred from; the log does not change
+     * the random stream.
      */
     @Override
     @SuppressWarnings("unchecked")
@@ -546,13 +689,63 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
                 return ParallelTask.create(handed, queueSecond ? sol0 : sol1);
             } else {
                 long task = createTaskIdentifier();
-                S solution = problem.createSolution();
-                if (log != null) {
-                    log.created(task, Lineage.Kind.RANDOM, evaluations, solution, null, null, null);
+                StartingParents<S> parents = startingParents;
+                if (parents == null) {
+                    S solution = problem.createSolution();
+                    if (log != null) {
+                        log.created(task, Lineage.Kind.RANDOM, evaluations, solution, null, null, null);
+                    }
+                    return ParallelTask.create(task, solution);
                 }
-                return ParallelTask.create(task, solution);
+                Bred<S> bred = breed(parents);
+                if (log != null) {
+                    log.created(task, Lineage.Kind.OFFSPRING, evaluations, bred.child(), bred.parent1(),
+                            bred.parent2(), bred.crossed());
+                }
+                return ParallelTask.create(task, bred.child());
             }
         }
+    }
+
+    /**
+     * Creates the solution of a task while the algorithm cannot mate yet, because too few results
+     * have come back: a random solution or, in a run started from given solutions
+     * ({@link #setInitialSolutions}), a child of two of them picked at random, crossed with
+     * {@link #crossover} and mutated with {@link #mutation} (a mutated copy of one, for an algorithm
+     * without a crossover, such as PAES). A child that repeats one of them or a member of the
+     * population is bred again, up to 1000 attempts; if the last one still repeats, a warning is
+     * logged and it is used anyway. Call it under the population lock, which guards the
+     * operators. MOEA/D and PAES, which create their tasks themselves, call it too.
+     *
+     * @return a new solution, not yet evaluated
+     */
+    protected S createStartingSolution() {
+        StartingParents<S> parents = startingParents;
+        return parents == null ? problem.createSolution() : breed(parents).child();
+    }
+
+    /** A child of the starting parents (see {@link #createStartingSolution()}). */
+    @SuppressWarnings("unchecked")
+    private Bred<S> breed(StartingParents<S> parents) {
+        JMetalRandom random = JMetalRandom.getInstance();
+        List<S> solutions = parents.solutions();
+        CrossoverOperator<S> crossing = crossover;
+        S parent1, parent2, crossed, child;
+        boolean duplicate;
+        int attempts = 0;
+        do {
+            parent1 = solutions.get(random.nextInt(0, solutions.size() - 1));
+            parent2 = crossing == null ? null : solutions.get(random.nextInt(0, solutions.size() - 1));
+            crossed = crossing == null ? parent1 : child(crossing.execute(List.of(parent1, parent2)), 0);
+            child = (S) crossed.copy();
+            mutation.execute(child);
+            duplicate = parents.keys().contains(solutionKey(child)) || solutionInThePopulation(child);
+        } while (duplicate && ++attempts < MAX_DUPLICATE_RETRIES);
+        if (duplicate) {
+            Log.warn("Could not breed a non-duplicate child of the given solutions after " + MAX_DUPLICATE_RETRIES
+                    + " retries, using the last one");
+        }
+        return new Bred<>(child, parent1, parent2, crossing == null ? null : crossed);
     }
 
     /** Member {@code index} of a list, or {@code null} if it has fewer. */
