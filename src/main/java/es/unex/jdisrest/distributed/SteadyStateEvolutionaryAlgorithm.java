@@ -62,7 +62,8 @@ import java.util.stream.IntStream;
  *       {@code synchronized (population)}, and {@link #createNewTask()} reads {@link #crossover}
  *       and {@link #mutation} under the same lock. {@link #setVariation} takes it too, so no task
  *       mixes an old and a new operator. Subclasses that override {@code createNewTask()} must
- *       read the operators inside that lock as well.</li>
+ *       read the operators inside that lock as well, and call
+ *       {@link #createStartingSolution()} inside it.</li>
  *   <li>{@link #attributes} is a concurrent map: the algorithm thread writes it, REST threads
  *       read it whenever they evaluate the stopping condition.</li>
  *   <li>The external {@link #archive} holds copies of its own, never the population members:
@@ -529,11 +530,12 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      *
      * <p>This is the extension point for algorithms that do not start from
      * {@link #populationSize} solutions: a subclass whose {@link #createInitialTasks()} calls
-     * {@code createInitialSolutions(1)}, for instance, starts a single-solution strategy with the
-     * same warm-start support, and MOEA/D calls {@code createInitialSolutions(populationSize)} to
-     * map solution {@code i} to subproblem {@code i}. A subclass that overrides
-     * {@code createInitialTasks()} <em>without</em> calling this method bypasses it, and gets
-     * neither the warm start nor the copy of the file.
+     * {@code createInitialSolutions(1)} and keeps the first solution, as PAES does, starts a
+     * single-solution strategy with the same support for given solutions and the warm start, and
+     * MOEA/D calls {@code createInitialSolutions(populationSize)} to map solution {@code i} to
+     * subproblem {@code i}. A subclass that overrides {@code createInitialTasks()}
+     * <em>without</em> calling this method bypasses it: its run ignores the given solutions, has no
+     * warm start and copies no file.
      *
      * @param count number of solutions requested
      * @return the solutions, not yet evaluated

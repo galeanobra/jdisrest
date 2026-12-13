@@ -8,6 +8,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.uma.jmetal.operator.crossover.impl.SBXCrossover;
+import org.uma.jmetal.operator.mutation.MutationOperator;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.problem.multiobjective.zdt.ZDT1;
 import org.uma.jmetal.solution.doublesolution.DoubleSolution;
@@ -27,6 +29,9 @@ import static org.junit.jupiter.api.Assertions.*;
  * given solution has all its 30 variables at one value; a child of it, crossed with itself, which
  * SBX leaves as it is, and mutated with probability 1/30 per variable, keeps most of them, where
  * a random solution keeps none.
+ *
+ * <p>PAES has a single mutation: {@code setVariation(null, mutation)} replaces it for the
+ * candidates before the first result and for those after it, and a crossover is rejected.
  *
  * <p>Each test builds a master with its REST server, which registers itself in the static REST
  * layer of the JVM, and shuts it down, so that the next test can build its own; {@code mvn verify}
@@ -81,6 +86,22 @@ class GivenSolutionsIT {
         return solution.variables().stream().filter(variable -> variable == value).count();
     }
 
+    /** A mutation that sets every variable to one value, so that its children can be told apart. */
+    private record Fill(double value) implements MutationOperator<DoubleSolution> {
+        @Override
+        public DoubleSolution execute(DoubleSolution solution) {
+            for (int i = 0; i < solution.variables().size(); i++) {
+                solution.variables().set(i, value);
+            }
+            return solution;
+        }
+
+        @Override
+        public double mutationProbability() {
+            return 1.0;
+        }
+    }
+
     /** The solutions of the next {@code count} tasks of the algorithm. */
     private static List<DoubleSolution> next(SteadyStateEvolutionaryAlgorithm<DoubleSolution> algorithm, int count) {
         List<DoubleSolution> solutions = new ArrayList<>();
@@ -133,5 +154,34 @@ class GivenSolutionsIT {
         }
         assertTrue(ofTheFirst > 0 && ofTheSecond > 0,
                 "copies of both, picked at random: " + ofTheFirst + " and " + ofTheSecond);
+    }
+
+    @Test
+    void paesMutatesEveryCandidateWithTheMutationItIsGiven() {
+        SteadyStateEvolutionaryAlgorithm<DoubleSolution> paes = algorithm("algorithm = paes\nmaxEvaluations = 100\n");
+        paes.setInitialSolutions(List.of(filled(0.5)));
+        paes.setVariation(null, new Fill(0.75));
+
+        ParallelTask<DoubleSolution> initial = paes.createInitialTasks().getFirst();
+        DoubleSolution beforeTheFirstResult = paes.createNewTask().getContents();
+        new ZDT1().evaluate(initial.getContents());
+        paes.processComputedTask(initial);
+        DoubleSolution afterIt = paes.createNewTask().getContents();
+
+        assertEquals(30, kept(beforeTheFirstResult, 0.75), "a copy of the given solution, mutated with the new mutation");
+        assertEquals(30, kept(afterIt, 0.75), "a copy of the current solution, mutated with the new mutation");
+    }
+
+    @Test
+    void paesRefusesACrossoverAndKeepsItsMutation() {
+        SteadyStateEvolutionaryAlgorithm<DoubleSolution> paes = algorithm("algorithm = paes\nmaxEvaluations = 100\n");
+        paes.setInitialSolutions(List.of(filled(0.5)));
+
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                () -> paes.setVariation(new SBXCrossover(0.9, 20.0), new Fill(0.75)));
+
+        assertEquals("PAES does not cross: its crossover must be null", refused.getMessage());
+        assertTrue(kept(paes.createNewTask().getContents(), 0.5) >= KEPT,
+                "still a child of the configured mutation, which changes a few variables");
     }
 }

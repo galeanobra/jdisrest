@@ -3,6 +3,7 @@ package es.unex.jdisrest.distributed.algorithms.steadystate;
 import es.unex.jdisrest.distributed.Lineage;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import org.uma.jmetal.component.catalogue.common.termination.Termination;
+import org.uma.jmetal.operator.crossover.CrossoverOperator;
 import org.uma.jmetal.operator.mutation.MutationOperator;
 import org.uma.jmetal.parallel.asynchronous.task.ParallelTask;
 import org.uma.jmetal.problem.Problem;
@@ -14,6 +15,7 @@ import org.uma.jmetal.util.comparator.dominanceComparator.impl.DominanceWithCons
 import org.uma.jmetal.util.errorchecking.Check;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Distributed steady-state PAES (Pareto Archived Evolution Strategy).
@@ -31,7 +33,8 @@ import java.util.List;
  * probability {@code archiveSelectionProbability}, of an archive member), so several offspring of
  * the same current solution can be under evaluation at once. Each result is compared with the
  * current solution at the moment it arrives. The run starts from a single task; workers that ask for
- * work before its result has come back receive random solutions. No spare task is queued.
+ * work before its result has come back receive random solutions or, in a run started from given
+ * solutions, mutated copies of them. No spare task is queued.
  *
  * <h2>Archive</h2>
  * <p>Any {@link BoundedArchive} can be passed; the default is a {@link CrowdingDistanceArchive}, as
@@ -250,11 +253,32 @@ public class PAES<S extends Solution<?>> extends SteadyStateEvolutionaryAlgorith
         Check.probabilityIsValid(archiveSelectionProbability, "archiveSelectionProbability");
         Check.notNull(resultSource, "resultSource");
         synchronized (population) {
-            paes.setMutation(mutation);
-            paes.setArchiveSelectionProbability(archiveSelectionProbability);
-            // Keeps the inherited field in step; PAES never reads it (nor a crossover).
             setVariation(null, mutation);
+            paes.setArchiveSelectionProbability(archiveSelectionProbability);
             this.resultSource = resultSource;
+        }
+    }
+
+    /**
+     * Replaces the mutation of PAES while the run goes on, as {@link #reconfigure} does: it mutates
+     * every candidate created from now on, those before the first result included (see
+     * {@link #createNewTask()}). Candidates already under evaluation keep their solutions.
+     *
+     * @param crossover {@code null}, because PAES does not cross
+     * @param mutation  the new mutation
+     * @throws NullPointerException     if {@code mutation} is {@code null}
+     * @throws IllegalArgumentException if {@code crossover} is not {@code null}; nothing changes
+     */
+    @Override
+    public void setVariation(CrossoverOperator<S> crossover, MutationOperator<S> mutation) {
+        Objects.requireNonNull(mutation, "mutation must not be null");
+        if (crossover != null) {
+            throw new IllegalArgumentException("PAES does not cross: its crossover must be null");
+        }
+        synchronized (population) {
+            paes.setMutation(mutation);
+            // The inherited field mutates the candidates before the first result.
+            super.setVariation(null, mutation);
         }
     }
 
