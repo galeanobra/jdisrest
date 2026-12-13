@@ -311,6 +311,26 @@ class ConfiguredMasterTest {
     }
 
     @Test
+    void theSmsemoaPointsAreCheckedAgainstTheObjectivesOfTheProblem() {
+        String example = Path.of("examples", "smsemoa.properties").toString();
+
+        Outcome twoObjectives = launch(ZDT1_CLASS, "--check", example);
+        Outcome threeObjectives = launch(DTLZ2.class.getName(), "--check", example);
+        Outcome overridden = launch(DTLZ2.class.getName(), "--check", example, "idealPoint=0,0,0",
+                "referencePoint=1,1,1");
+
+        assertAll(
+                () -> assertEquals(List.of("Configuration OK for ZDT1: SMS-EMOA, 25000 evaluations, population 100, "
+                        + "ideal point [0, 0], reference point [1.1, 1.1], crossover sbx (probability 0.9, "
+                        + "distributionIndex 20), mutation polynomial (probability 0.03333, distributionIndex 20), "
+                        + "traces in traces"), twoObjectives.out().lines().toList(), "the example fits ZDT1"),
+                () -> assertEquals(1, threeObjectives.status(), "two values for the three objectives of DTLZ2"),
+                () -> assertEquals("Invalid configuration: idealPoint and referencePoint need one value per objective: "
+                        + "the problem has 3 objectives, the points 2 values", threeObjectives.err().strip()),
+                () -> assertEquals(0, overridden.status(), "three values each: " + overridden.err()));
+    }
+
+    @Test
     void aLaplaceScaleOfZeroFailsTheCheck() throws IOException {
         Outcome outcome = run(ZDT1::new, "--check", nsgaii("crossover = laplace", "crossover.scale = 0"));
 
@@ -423,6 +443,17 @@ class ConfiguredMasterTest {
                 () -> assertEquals(1, outcome.status(), "a usage error"),
                 () -> assertTrue(outcome.err().startsWith("Invalid arguments: " + reason), outcome.err()),
                 () -> assertTrue(outcome.err().contains("Usage: ConfiguredMaster <problemClass>"), outcome.err()));
+    }
+
+    @Test
+    void aRunWithSmsemoaPointsThatDoNotFitFailsBeforeTheMasterStarts() {
+        Outcome outcome = run(DTLZ2::new, "localhost", "8080", Path.of("examples", "smsemoa.properties").toString());
+
+        assertAll(
+                () -> assertEquals(1, outcome.status(), "the run rejects what the check rejects"),
+                () -> assertTrue(outcome.err().startsWith("Invalid configuration: idealPoint and referencePoint need "
+                        + "one value per objective"), outcome.err()),
+                () -> assertNull(MasterFacade.configurationHandler(), "no handler registered"));
     }
 
     // ── Problems of every encoding ────────────────────────────────────────────

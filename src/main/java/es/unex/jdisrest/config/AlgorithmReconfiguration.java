@@ -3,10 +3,12 @@ package es.unex.jdisrest.config;
 import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.NSGAII;
 import es.unex.jdisrest.distributed.algorithms.steadystate.PAES;
+import es.unex.jdisrest.distributed.algorithms.steadystate.SMSEMOA;
 import es.unex.jdisrest.distributed.rest.ConfigurationHandler;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import es.unex.jdisrest.util.Log;
@@ -23,23 +25,24 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Changes the configuration of a running NSGA-II, PAES or MOEA/D ({@code POST /api/v1/config})
- * and records every change in the traces with a {@link ConfigHistory}. {@link ConfiguredMaster}
- * registers one with {@link MasterFacade#setConfigurationHandler}; a program that builds its
- * algorithm from an {@link AlgorithmConfig} by other means can register one too.
+ * Changes the configuration of a running NSGA-II, PAES, MOEA/D or SMS-EMOA
+ * ({@code POST /api/v1/config}) and records every change in the traces with a
+ * {@link ConfigHistory}. {@link ConfiguredMaster} registers one with
+ * {@link MasterFacade#setConfigurationHandler}; a program that builds its algorithm from an
+ * {@link AlgorithmConfig} by other means can register one too.
  *
  * <h2>What can change</h2>
  * <p>The new text is a complete properties file, read for the layout of the run (the operator
  * keys of each segment, the {@code k/n} probabilities and the operator checks, see
  * {@link SolutionLayout}) and checked against the objectives of the problem (the MOEA/D lattice
- * size). For a composite problem it therefore needs the prefixed keys of each segment, and a key
- * without a prefix is unknown. It must describe the same algorithm, with the same population or
- * archive size, MOEA/D weights and neighborhood size, and traces folder (see
- * {@link AlgorithmConfig#fixedDuringRun}), and a {@code maxEvaluations} greater than the
- * evaluations already done. Everything else comes from the new text, so a key left out takes its
- * default value, as when the run starts. The new operators of each segment and PAES or MOEA/D
- * settings apply from then on: to the tasks created and, for the MOEA/D replacement, to the
- * results that arrive.
+ * size, the number of values of the SMS-EMOA points). For a composite problem it therefore needs
+ * the prefixed keys of each segment, and a key without a prefix is unknown. It must describe the
+ * same algorithm, with the same population or archive size, MOEA/D weights and neighborhood size,
+ * and traces folder (see {@link AlgorithmConfig#fixedDuringRun}), and a {@code maxEvaluations}
+ * greater than the evaluations already done. Everything else comes from the new text, so a key
+ * left out takes its default value, as when the run starts. The new operators of each segment
+ * and PAES, MOEA/D or SMS-EMOA settings apply from then on: to the tasks created and, for the
+ * MOEA/D replacement and the box of the SMS-EMOA contributions, to the results that arrive.
  *
  * <h2>An evaluation budget</h2>
  * <p>Every change installs a {@link TerminationByEvaluations} with the new {@code maxEvaluations}
@@ -49,8 +52,9 @@ import java.util.Objects;
  *
  * <h2>Failures</h2>
  * <p>Nothing changes unless everything can change: the text is parsed and checked, and the
- * operators are built, before the running algorithm is touched, and {@code PAES} and
- * {@code MOEAD} check every argument of their {@code reconfigure} before they change anything.
+ * operators are built, before the running algorithm is touched, and {@code PAES}, {@code MOEAD}
+ * and {@code SMSEMOA} check every argument of their {@code reconfigure} before they change
+ * anything.
  * <ul>
  *   <li>{@link InvalidConfigurationException} (an {@link IllegalArgumentException}, answered
  *       {@code 422}): the text is wrong, changes a fixed setting, or cannot be applied, which
@@ -72,7 +76,10 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
     private final SteadyStateEvolutionaryAlgorithm<?> algorithm;
     /** The layout new configurations are read for. */
     private final SolutionLayout layout;
-    /** The objectives of the problem, which the MOEA/D lattice size of new configurations must fit. */
+    /**
+     * The objectives of the problem, which the MOEA/D lattice size and the SMS-EMOA points of new
+     * configurations must fit.
+     */
     private final int numberOfObjectives;
     private final ConfigHistory history;
     private AlgorithmConfig current;
@@ -137,8 +144,8 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
      * {@link DoubleProblem}, and need not create another.
      *
      * @param layout             the layout new configurations are read for
-     * @param numberOfObjectives the objectives of the problem, which the MOEA/D lattice size of new
-     *                           configurations must fit
+     * @param numberOfObjectives the objectives of the problem, which the MOEA/D lattice size and
+     *                           the SMS-EMOA points of new configurations must fit
      * @throws IllegalArgumentException if the algorithm is not the one the configuration describes
      */
     AlgorithmReconfiguration(SteadyStateEvolutionaryAlgorithm<?> algorithm, AlgorithmConfig initial,
@@ -290,6 +297,14 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
                         moead.neighborhoodSelectionProbability(), moead.maximumNumberOfReplacedSolutions(),
                         moead.aggregation(), moead.normalizeObjectives()));
             }
+            case SMSEMOAConfig smsemoa -> {
+                if (!(algorithm instanceof SMSEMOA<S> running)) {
+                    throw new IllegalStateException("the running algorithm is not SMS-EMOA");
+                }
+                applying(() -> running.reconfigure(variation.createCrossover(), variation.createMutation(),
+                        AlgorithmConfigParser.values(smsemoa.idealPoint()),
+                        AlgorithmConfigParser.values(smsemoa.referencePoint())));
+            }
         }
     }
 
@@ -308,9 +323,9 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
     }
 
     /**
-     * Throws unless the algorithm is one the configuration can drive: PAES and MOEA/D need their
-     * own class, whose {@code reconfigure} takes their settings; NSGA-II needs an algorithm whose
-     * variation is the crossover and mutation pair of
+     * Throws unless the algorithm is one the configuration can drive: PAES, MOEA/D and SMS-EMOA
+     * need their own class, whose {@code reconfigure} takes their settings; NSGA-II needs an
+     * algorithm whose variation is the crossover and mutation pair of
      * {@link SteadyStateEvolutionaryAlgorithm#setVariation}, which PAES and MOEA/D are not.
      */
     private static void requireDrives(AlgorithmConfig config, SteadyStateEvolutionaryAlgorithm<?> algorithm) {
@@ -318,6 +333,7 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
             case NSGAIIConfig _ -> !(algorithm instanceof PAES || algorithm instanceof MOEAD);
             case PAESConfig _ -> algorithm instanceof PAES;
             case MOEADConfig _ -> algorithm instanceof MOEAD;
+            case SMSEMOAConfig _ -> algorithm instanceof SMSEMOA;
         };
         if (!fits) {
             throw new IllegalArgumentException("a " + config.getClass().getSimpleName() + " cannot drive a running "

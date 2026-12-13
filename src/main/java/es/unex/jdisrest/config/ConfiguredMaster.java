@@ -3,6 +3,7 @@ package es.unex.jdisrest.config;
 import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.SolutionLayout.UnsupportedProblemException;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
@@ -10,6 +11,7 @@ import es.unex.jdisrest.distributed.SteadyStateEvolutionaryAlgorithm;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.NSGAII;
 import es.unex.jdisrest.distributed.algorithms.steadystate.PAES;
+import es.unex.jdisrest.distributed.algorithms.steadystate.SMSEMOA;
 import es.unex.jdisrest.distributed.rest.MasterFacade;
 import es.unex.jdisrest.util.Log;
 import es.unex.jdisrest.util.SolutionVariables.Encoding;
@@ -37,8 +39,8 @@ import java.util.stream.Collectors;
 
 /**
  * Launches a master for a problem of any encoding with the algorithm and settings of a
- * configuration file (see {@link AlgorithmConfig}): NSGA-II, PAES or MOEA/D, whose evaluations the
- * workers do.
+ * configuration file (see {@link AlgorithmConfig}): NSGA-II, PAES, MOEA/D or SMS-EMOA, whose
+ * evaluations the workers do.
  *
  * <pre>
  * java -cp &lt;classpath&gt; es.unex.jdisrest.config.ConfiguredMaster &lt;problemClass&gt; &lt;host&gt; &lt;port&gt; &lt;configFile&gt; [key=value ...]
@@ -62,9 +64,10 @@ import java.util.stream.Collectors;
  *   <li>{@code key=value}: replaces or adds that key of the file, taken literally, for instance
  *       {@code maxEvaluations=200} for a short test.</li>
  *   <li>{@code --check}: reads the file for the problem, which checks everything a run would
- *       reject (every value, the operators, which are built, and the MOEA/D lattice size against
- *       the objectives), prints {@code Configuration OK for <title>: <summary>} and exits without
- *       starting the master. For a problem whose variables are not real, or whose solutions are
+ *       reject (every value, the operators, which are built, and the MOEA/D lattice size and the
+ *       SMS-EMOA points against the objectives), prints
+ *       {@code Configuration OK for <title>: <summary>} and exits without starting the master.
+ *       For a problem whose variables are not real, or whose solutions are
  *       composite, a second line gives the segments of its solutions, each with the number of
  *       values that {@code k/n} counts in its operators, and the keys that choose those operators,
  *       for instance {@code Variables: integer (10 integer variables), real (10 real variables);
@@ -410,8 +413,8 @@ public final class ConfiguredMaster {
      * @throws RuntimeException if the algorithm cannot be built: an
      *                          {@link IllegalArgumentException} before anything is built for a
      *                          configuration read for another encoding or for composite solutions,
-     *                          or for a problem without variables; MOEA/D and PAES check their
-     *                          arguments before the server starts
+     *                          or for a problem without variables; MOEA/D, PAES and SMS-EMOA
+     *                          check their arguments before the server starts
      */
     public static SteadyStateEvolutionaryAlgorithm<DoubleSolution> createAlgorithm(String host, int port,
             DoubleProblem problem, AlgorithmConfig config) {
@@ -422,20 +425,21 @@ public final class ConfiguredMaster {
      * Builds the algorithm a configuration describes, which starts its REST server: an
      * {@link NSGAII}; a {@link PAES} whose archive is a {@link CrowdingDistanceArchive} of
      * {@code archiveSize} solutions with constraint-aware dominance
-     * ({@link DominanceWithConstraintsComparator}); or a {@link MOEAD}, which picks its parents
-     * itself and so takes no selection operator. Their crossover and mutation are those of the
-     * configuration's {@link Variation}: the operators of the single segment of a problem that is
-     * not composite, or composite operators of those of each segment. The stopping criterion is a
-     * {@link TerminationByEvaluations} of {@code maxEvaluations}, which an
-     * {@link AlgorithmReconfiguration} can replace.
+     * ({@link DominanceWithConstraintsComparator}); a {@link MOEAD}, which picks its parents
+     * itself and so takes no selection operator; or an {@link SMSEMOA} that measures the
+     * hypervolume contributions in the box of the ideal and the reference point. Their crossover
+     * and mutation are those of the configuration's {@link Variation}: the operators of the single
+     * segment of a problem that is not composite, or composite operators of those of each segment.
+     * The stopping criterion is a {@link TerminationByEvaluations} of {@code maxEvaluations}, which
+     * an {@link AlgorithmReconfiguration} can replace.
      *
      * <p>The configuration must have been read for the layout of the problem's solutions, which is
      * checked first, so that the operators fit them: a {@link DoubleProblem} is checked as by the
      * overload for it, without creating a solution, and any other problem creates one solution
      * ({@link SolutionLayout#of}). A configuration read by
      * {@link AlgorithmConfig#load(Path, List, Problem)} for the same problem then builds without
-     * errors: its operators have been built once already, and the MOEA/D lattice size checked
-     * against the objectives.
+     * errors: its operators have been built once already, and the MOEA/D lattice size and the
+     * SMS-EMOA points checked against the objectives.
      *
      * @param host    the host the master advertises to the workers
      * @param port    the port of the REST server
@@ -447,8 +451,8 @@ public final class ConfiguredMaster {
      *                                  encoding or size of a segment, or a composite where the
      *                                  solutions are not), or the problem's solutions cannot be
      *                                  configured; nothing is built then
-     * @throws RuntimeException         if the algorithm cannot be built otherwise; MOEA/D and PAES
-     *                                  check their arguments before the server starts
+     * @throws RuntimeException         if the algorithm cannot be built otherwise; MOEA/D, PAES
+     *                                  and SMS-EMOA check their arguments before the server starts
      */
     public static <S extends Solution<?>> SteadyStateEvolutionaryAlgorithm<S> createAlgorithm(String host, int port,
             Problem<S> problem, AlgorithmConfig config) {
@@ -474,6 +478,10 @@ public final class ConfiguredMaster {
                     moead.neighborhoodSelectionProbability(), moead.aggregation(),
                     moead.maximumNumberOfReplacedSolutions(), moead.weights(), moead.normalizeObjectives(), null,
                     traces);
+            case SMSEMOAConfig smsemoa -> new SMSEMOA<>(host, port, problem, smsemoa.populationSize(),
+                    variation.createCrossover(), variation.createMutation(), termination,
+                    AlgorithmConfigParser.values(smsemoa.idealPoint()),
+                    AlgorithmConfigParser.values(smsemoa.referencePoint()), traces);
         };
     }
 

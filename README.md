@@ -201,7 +201,7 @@ For a problem class with a public no-argument constructor, whose
 solutions have real, integer or binary variables or are composites of
 those, you need not write the master at all:
 `es.unex.jdisrest.config.ConfiguredMaster` reads the algorithm (NSGA-II,
-PAES or MOEA/D), the evaluation budget and the operators from a
+PAES, MOEA/D or SMS-EMOA), the evaluation budget and the operators from a
 properties file. The files in [`examples/`](examples) list every key with
 its default, for real-coded problems and for the operators of each other
 encoding (`integer.properties`, `binary.properties` and
@@ -264,7 +264,7 @@ jdisrest/
 │   ├── operator/                 # Custom jMetal operators
 │   └── util/                     # Logging, timings, variable encodings, trace files
 ├── src/test/java/                # JUnit unit tests, and *IT integration tests (mvn verify)
-├── examples/                     # Configuration files for NSGA-II, PAES and MOEA/D, every encoding
+├── examples/                     # Configuration files for NSGA-II, PAES, MOEA/D and SMS-EMOA, every encoding
 ├── python/
 │   ├── pyproject.toml            # PEP 621 metadata
 │   ├── jdisrest/                 # Worker-side Python package and command-line worker
@@ -284,7 +284,9 @@ jdisrest/
 - `es.unex.jdisrest.distributed.algorithms.steadystate.{NSGAII,MOEAD,SMSEMOA,PAES}`:
   algorithm variants. The weight vectors of MOEA/D (spread over the simplex
   for any population size, or a simplex lattice) and its aggregation
-  functions live in `MOEADWeights` and `MOEADAggregation`.
+  functions live in `MOEADWeights` and `MOEADAggregation`, and the fixed
+  box in which SMS-EMOA can measure the hypervolume contributions, between
+  an ideal and a reference point, in `HypervolumeSelection`.
 - `es.unex.jdisrest.distributed.RestWorker`: Java worker that connects to a
   running master over REST (heartbeats, retries, failure reports, a check
   of the task's layout against the local problem, repaired variables sent
@@ -311,8 +313,8 @@ jdisrest/
   `PythonProcessEvaluator` evaluates in a Python child process that speaks
   a line-based JSON protocol over its standard input and output, which the
   developer manual describes.
-- `es.unex.jdisrest.config.AlgorithmConfig`: reads NSGA-II, PAES and MOEA/D
-  settings (budget, population or archive size, operators with their
+- `es.unex.jdisrest.config.AlgorithmConfig`: reads NSGA-II, PAES, MOEA/D and
+  SMS-EMOA settings (budget, population or archive size, operators with their
   probabilities and parameters, traces folder) from a properties file, and
   checks them before anything starts. Problems of every encoding: real,
   integer and binary variables, and composites of them, with the operators

@@ -3,8 +3,10 @@ package es.unex.jdisrest.config;
 import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
+import es.unex.jdisrest.distributed.algorithms.steadystate.HypervolumeSelection;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEADWeights;
 import es.unex.jdisrest.distributed.algorithms.steadystate.PAES;
@@ -200,7 +202,7 @@ final class AlgorithmConfigParser {
 
     /**
      * Checks what depends on the number of objectives of the problem: the size of the MOEA/D
-     * lattice weights.
+     * lattice weights, and the number of values of the SMS-EMOA points.
      *
      * @throws InvalidConfigurationException if the configuration cannot run with that many objectives
      * @throws IllegalArgumentException      if {@code numberOfObjectives} is not positive
@@ -215,6 +217,20 @@ final class AlgorithmConfigParser {
                 throw invalid("populationSize: " + reason + " (spread weights take any size)");
             }
         }
+        if (config instanceof SMSEMOAConfig smsemoa && smsemoa.idealPoint().size() != numberOfObjectives) {
+            throw invalid("idealPoint and referencePoint need one value per objective: the problem has "
+                    + numberOfObjectives + " objectives, the points " + smsemoa.idealPoint().size() + " values");
+        }
+    }
+
+    /**
+     * The values of a point of a configuration, for the constructors that take an array.
+     *
+     * @param point the point, for instance {@link SMSEMOAConfig#idealPoint()}
+     * @return its values, in order
+     */
+    static double[] values(List<Double> point) {
+        return point.stream().mapToDouble(Double::doubleValue).toArray();
     }
 
     private static Properties load(String text, String source) {
@@ -438,7 +454,7 @@ final class AlgorithmConfigParser {
     AlgorithmConfig parse() {
         String algorithm = value("algorithm");
         if (algorithm == null) {
-            throw invalid("algorithm is required (nsgaii, paes or moead)");
+            throw invalid("algorithm is required (nsgaii, paes, moead or smsemoa)");
         }
         String name = algorithm.toLowerCase(Locale.ROOT);
         AlgorithmConfig config = switch (name) {
@@ -455,7 +471,8 @@ final class AlgorithmConfigParser {
                     resultSource(),
                     tracesFolder());
             case "moead" -> moead();
-            default -> throw invalid("algorithm must be nsgaii, paes or moead, got '" + algorithm + "'");
+            case "smsemoa" -> smsemoa();
+            default -> throw invalid("algorithm must be nsgaii, paes, moead or smsemoa, got '" + algorithm + "'");
         };
         rejectUnknownKeys(name);
         return config;
@@ -475,6 +492,36 @@ final class AlgorithmConfigParser {
         return new MOEADConfig(maxEvaluations, populationSize, weights, neighborSize, neighborhoodSelectionProbability,
                 maximumNumberOfReplacedSolutions, aggregation, bool("normalizeObjectives", false), variation(true),
                 tracesFolder());
+    }
+
+    private SMSEMOAConfig smsemoa() {
+        int maxEvaluations = maxEvaluations();
+        int populationSize = positiveInteger("populationSize", DEFAULT_SIZE);
+        List<Double> idealPoint = point("idealPoint");
+        List<Double> referencePoint = point("referencePoint");
+        String reason = HypervolumeSelection.check(values(idealPoint), values(referencePoint));
+        if (reason != null) {
+            throw invalid("idealPoint and referencePoint: " + reason);
+        }
+        return new SMSEMOAConfig(maxEvaluations, populationSize, idealPoint, referencePoint, variation(true),
+                tracesFolder());
+    }
+
+    /** A required point of SMS-EMOA: plain decimal numbers separated by commas, one per objective. */
+    private List<Double> point(String key) {
+        String text = value(key);
+        if (text == null || text.isEmpty()) {
+            throw invalid(key + " is required by smsemoa: one number per objective, separated by commas");
+        }
+        List<Double> point = new ArrayList<>();
+        for (String part : text.split(",", -1)) {
+            Double number = finiteNumber(part);
+            if (number == null) {
+                throw invalid(key + " must be numbers separated by commas, got '" + text + "'");
+            }
+            point.add(number);
+        }
+        return point;
     }
 
     private int maxEvaluations() {

@@ -1,5 +1,6 @@
 package es.unex.jdisrest.config;
 
+import es.unex.jdisrest.distributed.algorithms.steadystate.HypervolumeSelection;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEADWeights;
 import es.unex.jdisrest.distributed.algorithms.steadystate.PAES;
@@ -10,23 +11,25 @@ import org.uma.jmetal.problem.doubleproblem.DoubleProblem;
 import org.uma.jmetal.solution.doublesolution.DoubleSolution;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
- * Settings of an NSGA-II, PAES or MOEA/D run, read from a properties file. For a real-coded
- * problem ({@link DoubleProblem}, whose solutions are {@link DoubleSolution}s):
+ * Settings of an NSGA-II, PAES, MOEA/D or SMS-EMOA run, read from a properties file. For a
+ * real-coded problem ({@link DoubleProblem}, whose solutions are {@link DoubleSolution}s):
  *
  * <pre>
- * algorithm = nsgaii                # nsgaii, paes or moead
+ * algorithm = nsgaii                # nsgaii, paes, moead or smsemoa
  * maxEvaluations = 25000
- * populationSize = 100              # NSGA-II and MOEA/D; PAES uses archiveSize (default 100 for all)
+ * populationSize = 100              # all but PAES, which uses archiveSize (default 100 for all)
  * tracesFolder = traces             # optional: no traces when missing
  *
- * crossover = sbx                   # NSGA-II and MOEA/D; see CrossoverType
+ * crossover = sbx                   # all but PAES; see CrossoverType
  * crossover.probability = 0.9
  * crossover.distributionIndex = 20
  *
@@ -43,6 +46,9 @@ import java.util.Objects;
  * maximumNumberOfReplacedSolutions = 2   # MOEA/D only; at most neighborSize
  * aggregation = tchebycheff              # MOEA/D only: tchebycheff, wsum or pbi
  * normalizeObjectives = false            # MOEA/D only (see MOEADAggregation)
+ *
+ * idealPoint = 0, 0                 # SMS-EMOA only, required: one value per objective
+ * referencePoint = 1, 1             # SMS-EMOA only, required (see HypervolumeSelection)
  * </pre>
  *
  * <p>The repository's {@code examples} folder holds a self-documenting file for each algorithm,
@@ -50,10 +56,11 @@ import java.util.Objects;
  * {@code integer.properties}, {@code binary.properties} and {@code composite.properties}.
  *
  * <h2>Scope</h2>
- * <p>The algorithms are exactly {@code nsgaii}, {@code paes} and {@code moead}, one record each
- * ({@link NSGAIIConfig}, {@link PAESConfig}, {@link MOEADConfig}). The problem's solutions may be
- * {@link DoubleSolution}s, {@code IntegerSolution}s, {@code BinarySolution}s or
- * {@code CompositeSolution}s of those, which {@link SolutionLayout} describes as segments. The
+ * <p>The algorithms are exactly {@code nsgaii}, {@code paes}, {@code moead} and {@code smsemoa},
+ * one record each ({@link NSGAIIConfig}, {@link PAESConfig}, {@link MOEADConfig},
+ * {@link SMSEMOAConfig}). The problem's solutions may be {@link DoubleSolution}s,
+ * {@code IntegerSolution}s, {@code BinarySolution}s or {@code CompositeSolution}s of those,
+ * which {@link SolutionLayout} describes as segments. The
  * operators of each segment come from the catalogues of its encoding: {@link CrossoverType} and
  * {@link MutationType} for real variables, {@link IntegerCrossoverType} and
  * {@link IntegerMutationType} for integer ones, {@link BinaryCrossoverType} and
@@ -81,12 +88,14 @@ import java.util.Objects;
  *
  * <h2>Rules</h2>
  * <ul>
- *   <li>Only {@code algorithm} and {@code maxEvaluations} are required. The others default to the
- *       values above: in every segment, a crossover with probability 0.9 and a mutation with
- *       probability 1/n, SBX and polynomial mutation with distribution index 20 for real and
- *       integer variables, single-point crossover and bit-flip mutation for binary ones. With a
- *       population smaller than 20, the MOEA/D neighborhood defaults to the whole population, and
- *       the replaced solutions to at most the neighborhood size.</li>
+ *   <li>Only {@code algorithm} and {@code maxEvaluations} are required, and for SMS-EMOA
+ *       {@code idealPoint} and {@code referencePoint}, numbers separated by commas whose box
+ *       measures the hypervolume contributions. The others default to the values above: in every
+ *       segment, a crossover with probability 0.9 and a mutation with probability 1/n, SBX and
+ *       polynomial mutation with distribution index 20 for real and integer variables,
+ *       single-point crossover and bit-flip mutation for binary ones. With a population smaller
+ *       than 20, the MOEA/D neighborhood defaults to the whole population, and the replaced
+ *       solutions to at most the neighborhood size.</li>
  *   <li>Every probability can be written as {@code k/n}, for instance {@code 3/n}; the result must
  *       still lie in [0, 1]. In the probability of an operator, n is the size of its segment: its
  *       variables, or its bits for a binary segment, so 1/n is 1 in a segment of one variable. In
@@ -109,11 +118,11 @@ import java.util.Objects;
  * <h2>Validation</h2>
  * <p>Every value is checked before anything starts: ranges, the rules of each operator, the
  * operator constructors themselves (each operator is built once while parsing) and, with the
- * methods that take the problem, the MOEA/D lattice size against the number of objectives. A
- * configuration that loads therefore builds its algorithm, and the error of one that does not
- * names the key. The overloads that take only the number of variables or the layout check
- * everything but the lattice size, which the MOEA/D constructor checks again before its server
- * starts.
+ * methods that take the problem, the MOEA/D lattice size and the number of values of the
+ * SMS-EMOA points against the number of objectives. A configuration that loads therefore builds
+ * its algorithm, and the error of one that does not names the key. The overloads that take only
+ * the number of variables or the layout check everything but those two, which the MOEA/D and
+ * SMS-EMOA constructors check again before their servers start.
  *
  * <p>The methods that take a problem read its layout with {@link SolutionLayout#of}: a
  * {@link DoubleProblem} draws no random number, as in 1.2, while any other problem creates one
@@ -182,8 +191,9 @@ public sealed interface AlgorithmConfig {
     /**
      * Reads a configuration file for a real-coded problem, checking everything that depends on it:
      * the number of variables ({@code k/n} probabilities, the n-point crossover) and the number of
-     * objectives (the MOEA/D lattice size). This is what a launcher should call, so that a file
-     * it accepts is one the algorithm accepts. It creates no solution of the problem.
+     * objectives (the MOEA/D lattice size, the SMS-EMOA points). This is what a launcher should
+     * call, so that a file it accepts is one the algorithm accepts. It creates no solution of the
+     * problem.
      *
      * @param file      the properties file, read as UTF-8
      * @param overrides {@code key=value} entries that replace or add keys of the file, taken
@@ -201,7 +211,7 @@ public sealed interface AlgorithmConfig {
 
     /**
      * Reads a configuration file, checking everything that depends on the number of variables but
-     * not the MOEA/D lattice size, which depends on the number of objectives (see
+     * not what depends on the number of objectives (see
      * {@link #load(Path, List, DoubleProblem)}).
      *
      * @param file              the properties file, read as UTF-8
@@ -221,9 +231,9 @@ public sealed interface AlgorithmConfig {
      * Reads a configuration file for a problem of any encoding, checking everything that depends
      * on it: the layout of its solutions ({@link SolutionLayout#of}), which decides the operator
      * keys, their catalogues, the {@code k/n} probabilities and the operator checks, and the number
-     * of objectives (the MOEA/D lattice size). A {@link DoubleProblem} gives the configuration of
-     * {@link #load(Path, List, DoubleProblem)}; any other problem creates one solution to read its
-     * layout.
+     * of objectives (the MOEA/D lattice size, the SMS-EMOA points). A {@link DoubleProblem} gives
+     * the configuration of {@link #load(Path, List, DoubleProblem)}; any other problem creates one
+     * solution to read its layout.
      *
      * @param file      the properties file, read as UTF-8
      * @param overrides {@code key=value} entries that replace or add keys of the file, taken
@@ -243,8 +253,8 @@ public sealed interface AlgorithmConfig {
 
     /**
      * Reads a configuration file for the segments of a problem's solutions, checking everything
-     * that depends on them but not the MOEA/D lattice size, which depends on the number of
-     * objectives (see {@link #load(Path, List, Problem)}).
+     * that depends on them but not what depends on the number of objectives (see
+     * {@link #load(Path, List, Problem)}).
      *
      * @param file      the properties file, read as UTF-8
      * @param overrides {@code key=value} entries that replace or add keys of the file, taken
@@ -277,7 +287,7 @@ public sealed interface AlgorithmConfig {
 
     /**
      * Reads a configuration from the text of a properties file, checking everything that depends
-     * on the number of variables but not the MOEA/D lattice size (see
+     * on the number of variables but not what depends on the number of objectives (see
      * {@link #parseText(String, DoubleProblem)}).
      *
      * @param text              the text of a complete properties file: keys left out take their
@@ -310,8 +320,8 @@ public sealed interface AlgorithmConfig {
 
     /**
      * Reads a configuration from the text of a properties file for the segments of a problem's
-     * solutions, checking everything that depends on them but not the MOEA/D lattice size (see
-     * {@link #parseText(String, Problem)}).
+     * solutions, checking everything that depends on them but not what depends on the number of
+     * objectives (see {@link #parseText(String, Problem)}).
      *
      * @param text   the text of a complete properties file: keys left out take their defaults
      * @param layout the segments of the solutions, which decide the operator keys and what
@@ -355,7 +365,8 @@ public sealed interface AlgorithmConfig {
      * The settings that {@code next} changes but that are fixed while a run goes on: the
      * algorithm, the population or archive size (which shape the population, the archive and the
      * trace cadence), the MOEA/D weight vectors and neighborhood size (which shape the
-     * subproblems and their neighborhoods) and the traces folder. Everything else can change.
+     * subproblems and their neighborhoods) and the traces folder. Everything else can change, the
+     * SMS-EMOA ideal and reference points included.
      * Two spellings of the same traces folder, such as {@code traces}, {@code ./traces} and
      * {@code traces/}, are the same folder.
      *
@@ -368,6 +379,10 @@ public sealed interface AlgorithmConfig {
         if (current.getClass() != next.getClass()) {
             problems.add("algorithm cannot change during a run (" + name(current) + " to " + name(next) + ")");
         } else if (current instanceof NSGAIIConfig c && next instanceof NSGAIIConfig n
+                && c.populationSize() != n.populationSize()) {
+            problems.add("populationSize cannot change during a run (" + c.populationSize() + " to "
+                    + n.populationSize() + ")");
+        } else if (current instanceof SMSEMOAConfig c && next instanceof SMSEMOAConfig n
                 && c.populationSize() != n.populationSize()) {
             problems.add("populationSize cannot change during a run (" + c.populationSize() + " to "
                     + n.populationSize() + ")");
@@ -406,6 +421,7 @@ public sealed interface AlgorithmConfig {
             case NSGAIIConfig _ -> "nsgaii";
             case PAESConfig _ -> "paes";
             case MOEADConfig _ -> "moead";
+            case SMSEMOAConfig _ -> "smsemoa";
         };
     }
 
@@ -627,6 +643,42 @@ public sealed interface AlgorithmConfig {
         /** The value of the {@code weights} key for a method. */
         static String name(MOEADWeights.Method weights) {
             return weights.name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /**
+     * SMS-EMOA settings. The replacement discards the member of the last front with the smallest
+     * hypervolume contribution, measured in the fixed box between the ideal and the reference point
+     * ({@link HypervolumeSelection}), which have one value per objective of the problem.
+     *
+     * @param maxEvaluations evaluations after which the run stops
+     * @param populationSize number of solutions of the population
+     * @param idealPoint     the best value of each objective, the origin of the box; copied
+     * @param referencePoint the worst value of each objective that still counts, greater than the
+     *                       ideal point in every objective; copied
+     * @param variation      the crossover and the mutation of each segment
+     * @param tracesFolder   folder for the trace files, or {@code null} for none
+     */
+    record SMSEMOAConfig(int maxEvaluations, int populationSize, List<Double> idealPoint, List<Double> referencePoint,
+            Variation variation, String tracesFolder) implements AlgorithmConfig {
+
+        /** Copies the points into lists that cannot change. */
+        public SMSEMOAConfig {
+            idealPoint = List.copyOf(idealPoint);
+            referencePoint = List.copyOf(referencePoint);
+        }
+
+        @Override
+        public String describe() {
+            return "SMS-EMOA, " + maxEvaluations + " evaluations, population " + populationSize
+                    + ", ideal point " + point(idealPoint) + ", reference point " + point(referencePoint)
+                    + ", " + variation.describe() + traces(tracesFolder);
+        }
+
+        /** A point with every digit of its values, as in {@code [0, 1.25]}. */
+        static String point(List<Double> values) {
+            return values.stream().map(value -> BigDecimal.valueOf(value).stripTrailingZeros().toPlainString())
+                    .collect(Collectors.joining(", ", "[", "]"));
         }
     }
 }

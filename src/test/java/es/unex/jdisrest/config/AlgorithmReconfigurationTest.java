@@ -271,6 +271,21 @@ class AlgorithmReconfigurationTest {
     }
 
     @Test
+    void anSmsemoaConfigurationCannotDriveAnotherAlgorithm() throws IOException {
+        Named problem = mixed();
+        ServerlessAlgorithm<CompositeSolution> algorithm = algorithm(problem, START);
+        AlgorithmConfig initial = AlgorithmConfig.parseText(
+                "algorithm=smsemoa\nmaxEvaluations=1000\nidealPoint=0,0\nreferencePoint=1,1\n", problem);
+        ConfigHistory history = history(initial, START);
+
+        var exception = assertThrows(IllegalArgumentException.class,
+                () -> new AlgorithmReconfiguration(algorithm, initial, problem, history));
+
+        assertEquals("a SMSEMOAConfig cannot drive a running " + ServerlessAlgorithm.class.getName(),
+                exception.getMessage(), "the box needs an SMS-EMOA");
+    }
+
+    @Test
     void aRealCodedProblemWithoutVariablesIsRefusedByEitherConstructor() throws IOException {
         ZDT1 problem = new ZDT1(0);
         Problem<DoubleSolution> anyProblem = problem;

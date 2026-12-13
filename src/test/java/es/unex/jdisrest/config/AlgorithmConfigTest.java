@@ -3,6 +3,7 @@ package es.unex.jdisrest.config;
 import es.unex.jdisrest.config.AlgorithmConfig.MOEADConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.NSGAIIConfig;
 import es.unex.jdisrest.config.AlgorithmConfig.PAESConfig;
+import es.unex.jdisrest.config.AlgorithmConfig.SMSEMOAConfig;
 import es.unex.jdisrest.config.SolutionLayout.Segment;
 import es.unex.jdisrest.config.Variation.SegmentOperators;
 import es.unex.jdisrest.distributed.algorithms.steadystate.MOEAD;
@@ -32,6 +33,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -40,7 +42,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Algorithm configurations: the defaults and every key of the three algorithms, the messages of
+ * Algorithm configurations: the defaults and every key of the four algorithms, the messages of
  * missing and wrong values, files with overrides, byte order marks and backslashes, the checks
  * against a problem, the example files, the settings fixed during a run and the one-line
  * descriptions; then the operators of integer, binary and composite problems, with the keys of
@@ -332,13 +334,103 @@ class AlgorithmConfigTest {
                 "NSGA-II has no neighborhood: " + exception.getMessage());
     }
 
+    // ── SMS-EMOA ──────────────────────────────────────────────────────────────
+
+    @Test
+    void smsemoaWithOnlyTheRequiredKeysUsesTheDefaults() {
+        var config = assertInstanceOf(SMSEMOAConfig.class,
+                parse("algorithm=smsemoa", "maxEvaluations=1000", "idealPoint=0, 10", "referencePoint= 2 ,30 "));
+
+        assertAll(
+                () -> assertEquals(1000, config.maxEvaluations(), "maxEvaluations as given"),
+                () -> assertEquals(100, config.populationSize(), "default population"),
+                () -> assertEquals(List.of(0.0, 10.0), config.idealPoint(), "idealPoint, spaces ignored"),
+                () -> assertEquals(List.of(2.0, 30.0), config.referencePoint(), "referencePoint, spaces ignored"),
+                () -> assertEquals(new OperatorConfig<>(CrossoverType.SBX, 0.9, Map.of("distributionIndex", 20.0)),
+                        config.variation().realCrossover(), "default crossover: SBX 0.9 / 20"),
+                () -> assertEquals(new OperatorConfig<>(MutationType.POLYNOMIAL, 1.0 / VARIABLES,
+                        Map.of("distributionIndex", 20.0)), config.variation().realMutation(),
+                        "default mutation: polynomial 1/n / 20"),
+                () -> assertNull(config.tracesFolder(), "no traces by default"));
+    }
+
+    @Test
+    void smsemoaReadsEveryKey() {
+        var config = assertInstanceOf(SMSEMOAConfig.class, parse(
+                "algorithm=SMSEMOA", "maxEvaluations=3000", "populationSize=50", "tracesFolder=traces",
+                "idealPoint=-1.5, 0, 2e-3", "referencePoint=+1,.5,1E1",
+                "crossover=blxAlpha", "crossover.alpha=0.3", "mutation=uniform", "mutation.perturbation=0.2"));
+
+        assertAll(
+                () -> assertEquals(3000, config.maxEvaluations(), "maxEvaluations"),
+                () -> assertEquals(50, config.populationSize(), "populationSize"),
+                () -> assertEquals(List.of(-1.5, 0.0, 0.002), config.idealPoint(), "idealPoint"),
+                () -> assertEquals(List.of(1.0, 0.5, 10.0), config.referencePoint(), "referencePoint"),
+                () -> assertEquals(new OperatorConfig<>(CrossoverType.BLX_ALPHA, 0.9, Map.of("alpha", 0.3)),
+                        config.variation().realCrossover(), "crossover keys"),
+                () -> assertEquals(new OperatorConfig<>(MutationType.UNIFORM, 1.0 / VARIABLES,
+                        Map.of("perturbation", 0.2)), config.variation().realMutation(), "mutation keys"),
+                () -> assertEquals("traces", config.tracesFolder(), "tracesFolder"));
+    }
+
+    @Test
+    void theSmsemoaPointsCannotChangeAfterwards() {
+        List<Double> ideal = new ArrayList<>(List.of(0.0, 0.0));
+        var config = new SMSEMOAConfig(100, 10, ideal, List.of(1.0, 1.0),
+                assertInstanceOf(SMSEMOAConfig.class, parse("algorithm=smsemoa", "maxEvaluations=100",
+                        "idealPoint=0,0", "referencePoint=1,1")).variation(), null);
+
+        ideal.set(0, -5.0);
+
+        assertAll(
+                () -> assertEquals(List.of(0.0, 0.0), config.idealPoint(), "a copy of the list given"),
+                () -> assertThrows(UnsupportedOperationException.class, () -> config.referencePoint().set(0, 5.0)));
+    }
+
+    @Test
+    void anSmsemoaKeyInAnNsgaiiFileIsUnknown() {
+        var exception = rejection("algorithm=nsgaii", "maxEvaluations=100", "idealPoint=0,0");
+
+        assertTrue(exception.getMessage().startsWith("unknown keys for nsgaii with these operators: idealPoint."),
+                "NSGA-II has no box: " + exception.getMessage());
+    }
+
+    @Test
+    void aMisspeltSmsemoaKeyIsRejectedListingTheValidKeys() {
+        var exception = rejection("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0", "referencePoint=1,1",
+                "referencePiont=2,2");
+
+        assertEquals("unknown keys for smsemoa with these operators: referencePiont. Valid keys: algorithm, "
+                + "maxEvaluations, populationSize, idealPoint, referencePoint, crossover, crossover.probability, "
+                + "crossover.distributionIndex, mutation, mutation.probability, mutation.distributionIndex, tracesFolder",
+                exception.getMessage(), "the unknown key, then every valid key in reading order");
+    }
+
     // ── Missing and wrong values ──────────────────────────────────────────────
 
     static Stream<Arguments> wrongConfigurations() {
         return Stream.of(
-                Arguments.of(List.of("maxEvaluations=100"), "algorithm is required (nsgaii, paes or moead)"),
+                Arguments.of(List.of("maxEvaluations=100"), "algorithm is required (nsgaii, paes, moead or smsemoa)"),
+                Arguments.of(List.of("algorithm=spea2", "maxEvaluations=100"),
+                        "algorithm must be nsgaii, paes, moead or smsemoa, got 'spea2'"),
                 Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100"),
-                        "algorithm must be nsgaii, paes or moead, got 'smsemoa'"),
+                        "idealPoint is required by smsemoa: one number per objective, separated by commas"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0", "referencePoint= "),
+                        "referencePoint is required by smsemoa: one number per objective, separated by commas"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,,0", "referencePoint=1,1"),
+                        "idealPoint must be numbers separated by commas, got '0,,0'"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0;0", "referencePoint=1,1"),
+                        "idealPoint must be numbers separated by commas, got '0;0'"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0", "referencePoint=1,"),
+                        "referencePoint must be numbers separated by commas, got '1,'"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0",
+                        "referencePoint=1, 1e400"), "referencePoint must be numbers separated by commas, got '1, 1e400'"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0", "referencePoint=1,0"),
+                        "idealPoint and referencePoint: the reference point must be greater than the ideal point in "
+                                + "every objective, got [0.0, 0.0] and [1.0, 0.0]"),
+                Arguments.of(List.of("algorithm=smsemoa", "maxEvaluations=100", "idealPoint=0,0",
+                        "referencePoint=1,1,1"), "idealPoint and referencePoint: the ideal and the reference point need "
+                                + "one value per objective, as many in both, got 2 and 3"),
                 Arguments.of(List.of("algorithm=moead", "maxEvaluations=100", "neighborSize=0"),
                         "neighborSize must be a positive integer, got '0'"),
                 Arguments.of(List.of("algorithm=moead", "maxEvaluations=100", "neighborSize=101"),
@@ -698,6 +790,39 @@ class AlgorithmConfigTest {
     }
 
     @Test
+    void theSmsemoaExampleFitsTwoObjectivesAndOverridesFitOthers() {
+        Path example = Path.of("examples", "smsemoa.properties");
+
+        var config = assertInstanceOf(SMSEMOAConfig.class, AlgorithmConfig.load(example, List.of(), new ZDT1()));
+        var exception = assertThrows(InvalidConfigurationException.class,
+                () -> AlgorithmConfig.load(example, List.of(), new DTLZ2()));
+        var threeObjectives = assertInstanceOf(SMSEMOAConfig.class, AlgorithmConfig.load(example,
+                List.of("idealPoint=0,0,0", "referencePoint=1.1,1.1,1.1"), new DTLZ2()));
+
+        assertAll(
+                () -> assertEquals("SMS-EMOA, 25000 evaluations, population 100, ideal point [0, 0], reference point "
+                        + "[1.1, 1.1], crossover sbx (probability 0.9, distributionIndex 20), mutation polynomial "
+                        + "(probability 0.03333, distributionIndex 20), traces in traces", config.describe(),
+                        "the example, for the 30 variables of ZDT1"),
+                () -> assertEquals("idealPoint and referencePoint need one value per objective: the problem has 3 "
+                        + "objectives, the points 2 values", exception.getMessage(), "DTLZ2 has three objectives"),
+                () -> assertEquals(List.of(1.1, 1.1, 1.1), threeObjectives.referencePoint(), "overridden"));
+    }
+
+    @Test
+    void parsingATextForAProblemChecksTheSmsemoaPointsToo() {
+        String text = "algorithm=smsemoa\nmaxEvaluations=100\nidealPoint=0,0\nreferencePoint=1,1\n";
+
+        assertAll(
+                () -> assertThrows(InvalidConfigurationException.class, () -> AlgorithmConfig.parseText(text, new DTLZ2()),
+                        "two values for three objectives"),
+                () -> assertInstanceOf(SMSEMOAConfig.class, AlgorithmConfig.parseText(text, new ZDT1()),
+                        "two values for two objectives"),
+                () -> assertInstanceOf(SMSEMOAConfig.class, AlgorithmConfig.parseText(text, 12),
+                        "the number of variables alone does not check the points"));
+    }
+
+    @Test
     void loadingForAProblemReadsKOverNWithItsVariables() throws IOException {
         Path file = write(folder, "nsgaii.properties", "algorithm=nsgaii\nmaxEvaluations=100\nmutation.probability=3/n\n");
 
@@ -828,6 +953,31 @@ class AlgorithmConfigTest {
                 AlgorithmConfig.fixedDuringRun(moead, next), "the subproblems and their neighborhoods are fixed");
     }
 
+    static AlgorithmConfig runningSmsemoa() {
+        return parse("algorithm=smsemoa", "maxEvaluations=1000", "idealPoint=0,0", "referencePoint=1,1");
+    }
+
+    @Test
+    void changingTheSmsemoaPointsOperatorsAndBudgetIsAllowed() {
+        AlgorithmConfig next = parse("algorithm=smsemoa", "maxEvaluations=9000", "idealPoint=-1,-1",
+                "referencePoint=2,3", "crossover=blxAlpha", "mutation=random");
+
+        assertEquals(List.of(), AlgorithmConfig.fixedDuringRun(runningSmsemoa(), next), "the box can change");
+    }
+
+    @Test
+    void changingTheSmsemoaPopulationSizeOrAlgorithmIsForbidden() {
+        AlgorithmConfig population = parse("algorithm=smsemoa", "maxEvaluations=1000", "idealPoint=0,0",
+                "referencePoint=1,1", "populationSize=20");
+        AlgorithmConfig nsgaii = parse("algorithm=nsgaii", "maxEvaluations=1000");
+
+        assertAll(
+                () -> assertEquals(List.of("populationSize cannot change during a run (100 to 20)"),
+                        AlgorithmConfig.fixedDuringRun(runningSmsemoa(), population), "the population is fixed"),
+                () -> assertEquals(List.of("algorithm cannot change during a run (smsemoa to nsgaii)"),
+                        AlgorithmConfig.fixedDuringRun(runningSmsemoa(), nsgaii), "both algorithms are named"));
+    }
+
     @Test
     void changingFromNsgaiiToMoeadNamesBothAlgorithms() {
         AlgorithmConfig nsgaii = parse("algorithm=nsgaii", "maxEvaluations=1000");
@@ -865,6 +1015,16 @@ class AlgorithmConfigTest {
                 + "probability 0.9, at most 2 replaced), aggregation tchebycheff, crossover sbx (probability 0.9, "
                 + "distributionIndex 20), mutation polynomial (probability 0.03333, distributionIndex 20), traces in traces",
                 description, "every value the run uses");
+    }
+
+    @Test
+    void anSmsemoaDescriptionGivesThePointsWithEveryDigit() {
+        String description = parse("algorithm=smsemoa", "maxEvaluations=1000", "idealPoint=-0.0001, 100",
+                "referencePoint=1.23456789, 1e3", "mutation=random").describe();
+
+        assertEquals("SMS-EMOA, 1000 evaluations, population 100, ideal point [-0.0001, 100], reference point "
+                + "[1.23456789, 1000], crossover sbx (probability 0.9, distributionIndex 20), mutation random "
+                + "(probability 0.03333), no traces", description, "the box is not rounded");
     }
 
     @Test
@@ -1144,6 +1304,7 @@ class AlgorithmConfigTest {
             case NSGAIIConfig nsgaii -> nsgaii::mutation;
             case PAESConfig paes -> paes::mutation;
             case MOEADConfig moead -> moead::mutation;
+            case SMSEMOAConfig _ -> fail("SMS-EMOA came after 1.2 and has no accessors of 1.2");
         };
 
         var exception = assertThrows(IllegalStateException.class, mutation, "use variation() instead");
