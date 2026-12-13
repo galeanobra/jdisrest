@@ -66,8 +66,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Python, of its worker and of {@code watch_front.py}, are skipped, saying why.
  *
  * <p>Like {@code EndOfRunScenario}, a subclass starts a master, which registers itself in the
- * static REST layer of its JVM, one master at a time, so each needs a JVM of its own: its name
- * ends in {@code IT},
+ * static REST layer of its JVM. That layer serves one master at a time and keeps it registered
+ * after its shutdown, so each subclass needs a JVM of its own: its name ends in {@code IT},
  * Failsafe runs it in a new JVM ({@code mvn verify}), and it runs only when the system property
  * {@code jdisrest.it} is {@code true}. The discovery file, the traces and the result go to a
  * temporary folder.

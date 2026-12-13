@@ -82,10 +82,12 @@
                 <version>3.5.5</version>
             </plugin>
             <!-- Integration tests (*IT, which Surefire leaves out) run in mvn verify. Each class
-                 starts a real master, which registers itself in static singletons, so each gets a
-                 JVM of its own; they run only when jdisrest.it is true, so an IDE that runs every
-                 test in one JVM skips them. They run in target/it-workdir, so a file written to the
-                 current directory stays out of the source tree. -->
+                 starts real masters, which register themselves in the static REST layer of the
+                 JVM; it serves one master at a time and keeps the last one registered after its
+                 shutdown, so each class gets a JVM of its own. They run only when jdisrest.it is
+                 true, so an IDE that runs every test in one JVM skips them. They run in
+                 target/it-workdir, so a file written to the current directory stays out of the
+                 source tree. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>

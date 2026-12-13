@@ -13,8 +13,8 @@ import java.util.concurrent.Executors;
  *
  * <p>This class is <em>not</em> started via a {@code main()} method. Instead, the
  * constructor of {@link es.unex.jdisrest.distributed.AbstractMaster} (which every master
- * calls first) runs it programmatically, before the master has registered itself as the
- * active singleton and before the subclass constructors have built the algorithm's state.
+ * calls first) runs it programmatically, before the master has registered itself as the one
+ * the REST layer serves and before the subclass constructors have built the algorithm's state.
  * Requests that arrive in that window are harmless: {@link MasterFacade} has no master
  * yet, or one that is not ready ({@link MasterFacade#isReady()}), and the endpoints answer
  * accordingly (see {@code AbstractMaster.isReady()}). {@code AbstractMaster.shutdown()}

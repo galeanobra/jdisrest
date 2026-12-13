@@ -56,8 +56,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * {@code VAR.csv} and {@code FUN.csv} hold the rows of composite traces.
  *
  * <p>Like the other {@code *IT} classes, it starts a master, which registers itself in the static
- * REST layer of its JVM, one master at a time, so it needs a JVM of its own: Failsafe runs it in a
- * new JVM
+ * REST layer of its JVM. That layer serves one master at a time and keeps it registered after its
+ * shutdown, so the class needs a JVM of its own: Failsafe runs it in a new JVM
  * ({@code mvn verify}), and it runs only when the system property {@code jdisrest.it} is
  * {@code true}. The discovery file and {@code status.json} go to a temporary folder;
  * {@code VAR.csv} and {@code FUN.csv} go to the working directory, where the launcher writes them,

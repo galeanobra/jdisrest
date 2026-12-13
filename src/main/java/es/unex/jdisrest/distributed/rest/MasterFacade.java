@@ -29,17 +29,18 @@ import es.unex.jdisrest.util.Timings;
  * <h2>Why a static bridge?</h2>
  * Spring creates its beans (controllers, watchdog, etc.) eagerly at application
  * context startup, which happens inside the master's own constructor, <em>before</em> the
- * master has finished constructing itself. A static singleton pattern avoids a
- * circular dependency: the algorithm registers itself (via its constructor) and the Spring
- * beans query {@link #master()} on every request, always obtaining
- * the latest reference without needing constructor injection.
+ * master has finished constructing itself. A static reference avoids a circular dependency:
+ * the master registers itself as the one the REST layer serves, at the end of the
+ * {@link SteadyStateMaster} or {@link GenerationalMaster} constructor, and the Spring beans
+ * query {@link #master()} on every request, always obtaining the latest reference without
+ * needing constructor injection.
  *
  * <h2>Unified API</h2>
  * Controllers and the {@link WatchdogScheduler} never import {@link SteadyStateMaster}
  * or {@link GenerationalMaster} directly; they only call methods on this facade. The facade
  * delegates to the master the REST layer serves, a {@link SteadyStateMaster} or a
  * {@link GenerationalMaster}. There is one during normal operation; there is none only in the
- * brief window between Spring startup and the end of the master's constructor. Each call reads
+ * brief window between Spring startup and the master's registration. Each call reads
  * it once and keeps it for the whole call, since a master can take the place of one that has
  * been shut down (the facade then forgets the earlier run, see {@link #reset()}). A master that
  * exists but is not ready yet ({@link #isReady()}) is not finished and hands out no task,
@@ -673,7 +674,8 @@ public class MasterFacade {
     /**
      * Returns whether a master is registered.
      *
-     * @return {@code true} once a master has finished constructing itself
+     * @return {@code true} once a master has registered itself; it stays registered after its
+     *         shutdown, until another master takes its place
      */
     static boolean hasMaster() {
         return master() != null;
