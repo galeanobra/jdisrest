@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.uma.jmetal.solution.Solution;
 import org.uma.jmetal.solution.binarysolution.BinarySolution;
 import org.uma.jmetal.solution.binarysolution.impl.DefaultBinarySolution;
@@ -16,6 +17,7 @@ import org.uma.jmetal.util.binarySet.BinarySet;
 import org.uma.jmetal.util.bounds.Bounds;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -28,7 +30,10 @@ import java.util.function.IntFunction;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The trace files {@link TraceWriter} writes for every encoding, compared with the golden files in
@@ -45,6 +50,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
  * {@code BufferedWriter.newLine()}, the platform's line separator, so on Windows they write CRLF,
  * while {@code .gitattributes} checks the golden files out with LF everywhere. Nothing else in the
  * files depends on the platform.
+ *
+ * <p>{@code write} creates the folders of its files that do not exist, and writes nothing when it
+ * cannot create one.
  */
 class TraceWriterTest {
 
@@ -169,6 +177,32 @@ class TraceWriterTest {
         String written = Files.readString(var);
         assertEquals(text(GOLDEN.resolve("int-binary").resolve("aVAR_100.csv")).replace("\n", System.lineSeparator()),
                 written, "every row ends with the platform's line separator, the last one too");
+    }
+
+    /** A flat shape and a composite one, since each goes to its own jMetal writer. */
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"double", "int-double"})
+    void writeCreatesTheMissingFoldersOfBothFiles(String shape, @TempDir Path dir) throws IOException {
+        Path var = dir.resolve("run").resolve("variables").resolve("aVAR_100.csv");
+        Path fun = dir.resolve("objectives").resolve("aFUN_100.csv");
+
+        TraceWriter.write(shapes().get(shape), var.toString(), fun.toString(), ",");
+
+        assertEquals(text(GOLDEN.resolve(shape).resolve("aVAR_100.csv")), text(var), "the VAR rows of " + shape);
+        assertEquals(text(GOLDEN.resolve(shape).resolve("aFUN_100.csv")), text(fun), "the FUN rows of " + shape);
+    }
+
+    @Test
+    void aFileWhereAFolderShouldBeFailsBeforeAnythingIsWritten(@TempDir Path dir) throws IOException {
+        Path blocked = Files.writeString(dir.resolve("traces"), "not a folder");
+        Path fun = dir.resolve("aFUN_100.csv");
+
+        UncheckedIOException e = assertThrows(UncheckedIOException.class, () -> TraceWriter.write(
+                shapes().get("double"), blocked.resolve("aVAR_100.csv").toString(), fun.toString(), ","));
+
+        assertTrue(e.getMessage().contains(blocked.toString()), e.getMessage());
+        assertFalse(Files.exists(fun), "the FUN file, whose folder exists, is not written either");
+        assertEquals("not a folder", Files.readString(blocked));
     }
 
     @Test

@@ -5,6 +5,10 @@ import org.uma.jmetal.solution.compositesolution.CompositeSolution;
 import org.uma.jmetal.util.fileoutput.SolutionListOutput;
 import org.uma.jmetal.util.fileoutput.impl.DefaultFileOutputContext;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -27,8 +31,16 @@ import java.util.List;
 public final class TraceWriter {
     private TraceWriter() {}
 
-    /** Writes a (varPath, funPath) pair for the given snapshot using the proper writer. */
+    /**
+     * Writes a (varPath, funPath) pair for the given snapshot using the proper writer. The folders
+     * of both files, and those above them, are created first if they do not exist.
+     *
+     * @throws UncheckedIOException if a folder cannot be created, for instance because a file has
+     *                              its name; nothing is written then
+     */
     public static void write(List<? extends Solution<?>> snapshot, String varPath, String funPath, String separator) {
+        createFolderOf(varPath);
+        createFolderOf(funPath);
         if (!snapshot.isEmpty() && snapshot.get(0) instanceof CompositeSolution) {
             new CompositeSolutionListOutput(snapshot)
                 .setVarFileOutputContext(new DefaultFileOutputContext(varPath, separator))
@@ -39,6 +51,22 @@ public final class TraceWriter {
                 .setVarFileOutputContext(new DefaultFileOutputContext(varPath, separator))
                 .setFunFileOutputContext(new DefaultFileOutputContext(funPath, separator))
                 .print();
+        }
+    }
+
+    /**
+     * Creates the folder a file goes in, and those above it, unless it exists. A folder that
+     * exists is left alone, even a root, which {@link Files#createDirectories} may fail to check.
+     */
+    private static void createFolderOf(String file) {
+        Path folder = Path.of(file).toAbsolutePath().getParent();
+        if (folder == null || Files.isDirectory(folder)) {
+            return;
+        }
+        try {
+            Files.createDirectories(folder);
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not create the folder " + folder + " for " + file, e);
         }
     }
 
