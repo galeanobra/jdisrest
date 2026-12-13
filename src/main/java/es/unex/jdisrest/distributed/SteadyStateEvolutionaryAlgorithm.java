@@ -37,7 +37,8 @@ import java.util.stream.IntStream;
  * SMS-EMOA, MOEA/D): population management, offspring generation (selection → crossover →
  * mutation), duplicate detection via {@link #populationSignatures}, periodic trace output,
  * warm-start loading through {@link WarmStart}, and the main {@link #run()} loop that drives
- * the algorithm until the stopping criterion is met or a stop is requested.
+ * the algorithm until the stopping criterion is met, a result reaches the optimum the problem
+ * declares ({@link KnownOptimum}) or a stop is requested.
  *
  * <p>Concrete subclasses override {@link #processComputedTask} to implement their specific
  * environmental selection criterion (e.g., crowding-distance ranking for NSGA-II or
@@ -137,6 +138,17 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      */
     private volatile boolean runFinished;
     /**
+     * The optimum the problem declares ({@link KnownOptimum}), or {@code null} if it declares
+     * none: a result that reaches it ends the run.
+     */
+    private final Optimum optimum;
+    /**
+     * Set by {@link #waitForComputedTask()} on the algorithm thread when a result reaches
+     * {@link #optimum}; from then on {@link #stoppingConditionIsNotMet()} is {@code false}, so the
+     * loop ends once that result has been processed. Volatile, since REST threads read it.
+     */
+    private volatile boolean optimumReached;
+    /**
      * Set once {@link #attributes} holds what the termination reads: at the end of
      * {@link #initProgress()}, or at the algorithm thread's first successful check of the
      * stopping condition (for subclasses whose {@code initProgress()} does not call this one).
@@ -170,6 +182,9 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
             SelectionOperator<List<S>, List<S>> selection, Comparator<S> dominanceComparator,
             Termination termination, String tracesFolder) {
 
+        // Read before super(...), which starts the REST server: a problem that declares a wrong
+        // optimum must not leave a half-built master with a live server.
+        this.optimum = Optimum.of(problem);
         super(host, port, problem);  // boots Spring Boot here
         this.problem = problem;
         this.populationSize = populationSize;
@@ -188,6 +203,7 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
             SelectionOperator<List<S>, List<S>> selection, Comparator<S> dominanceComparator,
             Termination termination) {
 
+        this.optimum = Optimum.of(problem);
         super(problem);
         this.problem = problem;
         this.populationSize = populationSize;
@@ -209,6 +225,9 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
         // synchronizedList wrapper would only add a redundant second layer of locking.
         this.population = new ArrayList<>();
         archive = new BestSolutionsArchive<>(new NonDominatedSolutionListArchive<>(), populationSize);
+        if (optimum != null) {
+            Log.info("The run ends when a solution reaches the optimum of " + problem.name() + ": " + optimum);
+        }
     }
 
     // ── waitForWorkers() and acceptConnection() REMOVED ──────────────────────
@@ -543,17 +562,36 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
     // ── Main loop ─────────────────────────────────────────────────────────────
 
     /**
+     * Waits for the next result ({@link SteadyStateMaster#waitForComputedTask()}) and notes
+     * whether it reaches the optimum the problem declares ({@link KnownOptimum}): the run then
+     * ends once the result has been processed, as when {@link #termination} is met. Every result
+     * passes through here before {@link #processComputedTask}, so an override must call this
+     * method to keep the check.
+     */
+    @Override
+    public ParallelTask<S> waitForComputedTask() {
+        ParallelTask<S> task = super.waitForComputedTask();
+        if (task != null && optimum != null && !optimumReached && optimum.isReachedBy(task.getContents())) {
+            optimumReached = true;
+            Log.info("Result " + (evaluations + 1) + " reaches the optimum of " + problem.name() + " with "
+                    + Arrays.toString(task.getContents().objectives()) + ": the run ends once it is processed");
+        }
+        return task;
+    }
+
+    /**
      * Whether the run must go on: {@link #run()} has not finished, no stop has been requested
-     * ({@link #requestStop()}) and {@link #termination} is not met.
+     * ({@link #requestStop()}), no result has reached the optimum the problem declares
+     * ({@link KnownOptimum}) and {@link #termination} is not met.
      *
      * <p>Called by the algorithm thread after every result, and by REST threads before they
      * create a task and whenever they ask {@link #isFinished()}. The first two checks
      * short-circuit the termination, so once the run has finished or a stop has been requested
-     * the termination is no longer consulted. On the algorithm thread a met termination marks
-     * the run finished, under the lock {@link #setTermination} takes, so that the last check of
-     * the loop and a new criterion cannot cross. Subclasses that override this method should
-     * combine their condition with {@code super.stoppingConditionIsNotMet()} to keep these
-     * guarantees.
+     * the termination is no longer consulted. On the algorithm thread a met termination, or a
+     * reached optimum, marks the run finished, under the lock {@link #setTermination} takes, so
+     * that the last check of the loop and a new criterion cannot cross. Subclasses that override
+     * this method should combine their condition with {@code super.stoppingConditionIsNotMet()}
+     * to keep these guarantees.
      *
      * <p>Before the master is ready ({@link #isReady()}) a REST thread gets {@code true} without
      * consulting the termination: until {@link #initProgress()} has filled {@link #attributes},
@@ -566,10 +604,10 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
             return false;
         }
         if (Thread.currentThread() != algorithmThread) {
-            return !ready || !termination.isMet(attributes);
+            return !optimumReached && (!ready || !termination.isMet(attributes));
         }
         synchronized (terminationLock) {
-            if (termination.isMet(attributes)) {
+            if (optimumReached || termination.isMet(attributes)) {
                 runFinished = true;
                 return false;
             }
@@ -612,16 +650,17 @@ public class SteadyStateEvolutionaryAlgorithm<S extends Solution<?>> extends Ste
      * Checks that the problem's encoding can travel over the wire, records the start time and
      * runs the steady-state loop of {@link SteadyStateAlgorithm#run()}.
      *
-     * <p>However the loop ends — termination met, stop requested, interrupted, or an exception —
-     * the run is marked finished on the way out, so {@link #isFinished()} is {@code true} from
-     * then on and workers are told to stop instead of being handed tasks nobody will collect.
+     * <p>However the loop ends — termination met, optimum reached, stop requested, interrupted,
+     * or an exception — the run is marked finished on the way out, so {@link #isFinished()} is
+     * {@code true} from then on and workers are told to stop instead of being handed tasks nobody
+     * will collect.
      *
-     * <p>When the loop ends normally (termination met, stop requested or interrupted),
-     * {@link #saveTrace()} is called once more and writes a final snapshot, unless one was just
-     * written at the same evaluation count or no result was processed: the run's last state is
-     * traced even when the budget is not a multiple of the trace period or a stop ended the run
-     * early. A run that throws writes no final snapshot, and a final snapshot that cannot be
-     * written is logged as an error without failing the run, whose result is complete.
+     * <p>When the loop ends normally (termination met, optimum reached, stop requested or
+     * interrupted), {@link #saveTrace()} is called once more and writes a final snapshot, unless
+     * one was just written at the same evaluation count or no result was processed: the run's
+     * last state is traced even when the budget is not a multiple of the trace period or a stop
+     * ended the run early. A run that throws writes no final snapshot, and a final snapshot that
+     * cannot be written is logged as an error without failing the run, whose result is complete.
      */
     @Override
     public void run() {

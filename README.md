@@ -296,6 +296,9 @@ jdisrest/
   like those of the `VAR` traces, which `es.unex.jdisrest.util.TraceReader`
   reads back into solutions, so a run can start from the variables another
   run of the same problem wrote.
+- `es.unex.jdisrest.distributed.KnownOptimum`: optional interface implemented
+  by problems whose optimum is known and attainable; the steady-state
+  algorithms end the run once a feasible result reaches it.
 - `es.unex.jdisrest.util.SolutionVariables`: flattens `IntegerSolution`,
   `DoubleSolution`, `BinarySolution` (one `0` or `1` per bit) and
   `CompositeSolution` variables into the wire vector, describes its layout
