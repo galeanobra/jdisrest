@@ -51,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * <p>The algorithms have no REST server ({@link ServerlessAlgorithm}). An NSGA-II configuration
  * drives any algorithm whose variation is a crossover and a mutation, so these tests use NSGA-II
- * configurations; PAES and MOEA/D install the same operators through their own
+ * configurations; PAES, MOEA/D and SMS-EMOA install the same operators through their own
  * {@code reconfigure}.
  */
 class AlgorithmReconfigurationTest {

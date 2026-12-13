@@ -90,9 +90,9 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
      * and no solution of it is created.
      *
      * @param algorithm the running algorithm, built from {@code initial}, for instance by
-     *                  {@link ConfiguredMaster#createAlgorithm}: a {@link PAES} or {@link MOEAD}
-     *                  for their configurations, and for NSGA-II an {@link NSGAII} or another
-     *                  algorithm whose only variation is a crossover and a mutation
+     *                  {@link ConfiguredMaster#createAlgorithm}: a {@link PAES}, {@link MOEAD} or
+     *                  {@link SMSEMOA} for their configurations, and for NSGA-II an {@link NSGAII}
+     *                  or another algorithm whose only variation is a crossover and a mutation
      * @param initial   the configuration the run started with, of a problem that is not
      *                  composite with real variables; as in 1.2, the number of variables it was
      *                  read for is not compared with the problem's
@@ -117,9 +117,10 @@ public final class AlgorithmReconfiguration implements ConfigurationHandler {
      * while any other problem creates one solution, which draws the random numbers of its initial
      * values.
      *
-     * @param algorithm the running algorithm, built from {@code initial}: a {@link PAES} or
-     *                  {@link MOEAD} for their configurations, and for NSGA-II an {@link NSGAII}
-     *                  or another algorithm whose only variation is a crossover and a mutation
+     * @param algorithm the running algorithm, built from {@code initial}: a {@link PAES},
+     *                  {@link MOEAD} or {@link SMSEMOA} for their configurations, and for NSGA-II
+     *                  an {@link NSGAII} or another algorithm whose only variation is a crossover
+     *                  and a mutation
      * @param initial   the configuration the run started with, read for the layout of the
      *                  problem's solutions
      * @param problem   the problem of the run
